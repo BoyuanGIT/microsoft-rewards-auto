@@ -118,6 +118,7 @@
     menus: [],
     settings: {
       scope: 'global',
+      scopeAccId: null,
       dirty: false,
       snapshot: null,             // 表单初始序列化快照，用于脏检测
       opened: new Set(['autopilot', 'search', 'browser']),
@@ -524,6 +525,7 @@
   function switchView(name, opts = {}) {
     if (!VIEW_TITLES[name]) name = 'dashboard';
     const doSwitch = () => {
+      if (typeof opts.beforeSwitch === 'function') opts.beforeSwitch();
       S.view = name;
       $$('.nav-btn[data-view]').forEach((btn) => {
         const active = btn.dataset.view === name;
@@ -541,6 +543,7 @@
       closeAllMenus();
       try { history.replaceState(null, '', '#' + name); } catch { /* 忽略 */ }
 
+      renderAccountTabs();
       if (name === 'dashboard') renderDashboard();
       if (name === 'accounts') renderAccounts();
       if (name === 'settings') enterSettingsView();
@@ -597,14 +600,39 @@
     if (!id || S.currentAccountId === id) return;
     S.currentAccountId = id;
     localStorage.setItem('mr.currentAccountId', id);
-    if (S.settings.scope === 'account') updateScopeSelectLabel();
     renderAccountTabs();
     updateMobileAccountLabel();
     renderDashboard();
     if (S.view === 'accounts') renderAccounts();
-    if (S.view === 'settings' && !S.settings.dirty) populateSettingsForm();
-    else if (S.view === 'settings') updateScopeBanner();
     if (S.view === 'history') { S.historyPage = 1; loadHistory(true).then(renderHistory); }
+  }
+
+  function goAccountDashboard(accId) {
+    if (!accId) return;
+    switchView('dashboard', {
+      beforeSwitch: () => {
+        S.currentAccountId = accId;
+        localStorage.setItem('mr.currentAccountId', accId);
+      },
+    });
+  }
+
+  async function openAccountSettings(accId) {
+    const list = accountsList();
+    const target = list.find((a) => a.id === accId) || list[0];
+    if (!target) { toast('还没有账号，请先添加账号', 'info'); return; }
+    if (S.view === 'settings' && S.settings.dirty) {
+      const r = await confirmDialog({
+        title: '放弃未保存的设置更改？',
+        desc: `切换到「仅 ${target.label}」设置范围会重新载入该账号已保存的参数，当前未保存修改不会保留。`,
+        confirmText: '放弃并打开', cancelText: '取消',
+      });
+      if (!r) return;
+    }
+    S.settings.scope = 'account';
+    S.settings.scopeAccId = target.id;
+    S.settings.dirty = false;
+    switchView('settings', { force: true });
   }
 
   function updateMobileAccountLabel() {
@@ -612,20 +640,36 @@
     if ($('mobileAccName')) $('mobileAccName').textContent = cur ? `当前：${cur.label}` : '';
   }
 
+  function scopeAccount() {
+    const list = accountsList();
+    return list.find((a) => a.id === S.settings.scopeAccId) || currentAccount();
+  }
+
+  function scopeSelectValue() {
+    return S.settings.scope === 'account' ? `acc:${scopeAccount()?.id || ''}` : 'global';
+  }
+
   function updateScopeSelectLabel() {
     const sel = $('scopeSelect');
-    if (!sel || sel.options.length < 2) return;
-    const cur = currentAccount();
-    sel.options[1].textContent = cur ? `仅当前账号（${cur.label}）` : '仅当前账号';
+    if (!sel) return;
+    const list = accountsList();
+    const sig = list.map((a) => `${a.id}:${a.label}`).join('|');
+    if (sel.dataset.optSig !== sig) {
+      sel.dataset.optSig = sig;
+      sel.innerHTML = `<option value="global">全局默认（所有账号共享）</option>` +
+        list.map((a) => `<option value="acc:${esc(a.id)}">仅账号「${esc(a.label)}」</option>`).join('');
+    }
+    sel.value = scopeSelectValue();
   }
 
   function renderAccountTabs() {
     const host = $('accountTabs');
     if (!host) return;
     const cur = currentAccount();
+    const onDash = S.view === 'dashboard';
     const list = accountsList();
     host.innerHTML = list.map((a) => {
-      const active = cur && a.id === cur.id;
+      const active = onDash && cur && a.id === cur.id;
       const dayState = a.today?.state;
       const dotCls = !a.enabled ? '' : (dayState === 'done' ? ' ok' : (a.sessionMismatch ? ' err' : (dayState === 'pending' ? ' warn' : '')));
       return `<button type="button" class="acc-tab" data-acc-id="${esc(a.id)}" aria-current="${active ? 'true' : 'false'}" ${a.enabled ? '' : 'title="该账号已停用"'}>
@@ -635,7 +679,7 @@
       </button>`;
     }).join('');
     $$('[data-acc-id]', host).forEach((btn) => {
-      btn.addEventListener('click', () => selectAccount(btn.dataset.accId));
+      btn.addEventListener('click', () => goAccountDashboard(btn.dataset.accId));
     });
     updateMobileAccountLabel();
     updateScopeSelectLabel();
@@ -1808,6 +1852,7 @@
             <button type="button" class="btn sm ghost" data-menu-btn aria-haspopup="menu" aria-expanded="false" aria-label="更多账号操作">更多 ▾</button>
             <div class="menu-pop ac-menu" role="menu" hidden>
               <button type="button" role="menuitem" data-ac-act="rename">修改显示名称</button>
+              <button type="button" role="menuitem" data-ac-act="settings">调整该账号的设置</button>
               <button type="button" role="menuitem" data-ac-act="open-dash">在浏览器打开 Rewards 首页</button>
               ${sc ? `<button type="button" role="menuitem" data-ac-act="open-history">查看最近执行截图与记录</button>` : ''}
               <button type="button" role="menuitem" data-ac-act="close-window">关闭该账号打开的浏览器窗口</button>
@@ -1915,6 +1960,7 @@
         else if (act === 'verify') doVerifySession(id, btn);
         else if (act === 'refresh') doRefresh(id, btn);
         else if (act === 'rename') startInlineRename(card, a);
+        else if (act === 'settings') openAccountSettings(a.id);
         else if (act === 'open-dash') openForAccount(id, 'https://rewards.bing.com/earn');
         else if (act === 'open-history') { S.historyAcc = id; selectAccount(id); switchView('history'); }
         else if (act === 'close-window') closeBrowserFor(id);
@@ -2200,7 +2246,7 @@
     const base = deepClone(appCfg());
     base.tray = { enabled: true, autostart: true, ...(base.tray || {}) };
     if (scope === 'account') {
-      const cur = currentAccount();
+      const cur = scopeAccount();
       return deepMerge(base, cur?.overrides || {});
     }
     return base;
@@ -2238,7 +2284,6 @@
 
   function enterSettingsView() {
     updateScopeSelectLabel();
-    if ($('scopeSelect')) $('scopeSelect').value = S.settings.scope;
     if (!S.settings.dirty || !S.settings.initialized) populateSettingsForm();
     else { applyScopeRules(); updateDirtyUI(); }
     renderSkipListSettings();
@@ -2264,7 +2309,7 @@
 
   function applyScopeRules() {
     const accScope = S.settings.scope === 'account';
-    const cur = currentAccount();
+    const cur = scopeAccount();
     const scopedOff = accScope && (!cur || cur.enabled === false);
     for (const f of SETTING_FIELDS) {
       const el = $(f.id);
@@ -2282,31 +2327,31 @@
   }
 
   function updateScopeTags(accScope) {
-    const cur = currentAccount();
+    const cur = scopeAccount();
     const setTag = (id, text, cls) => {
       const el = $(id);
       if (!el) return;
       el.textContent = text;
       el.className = 'scope-tag ' + cls;
     };
-    setTag('scopeTagSearch', accScope ? `仅 ${cur ? cur.label : '当前账号'}` : '全局默认（可被账号覆盖）', accScope ? '' : 'global');
-    setTag('scopeTagTasks', accScope ? `任务开关仅 ${cur ? cur.label : '当前账号'}` : '任务开关（全局）', accScope ? '' : 'global');
-    setTag('scopeTagBrowser', accScope ? `内核仅 ${cur ? cur.label : '当前账号'}` : '浏览器内核（全局）', accScope ? '' : 'global');
-    setTag('scopeTagBrowserLocal', accScope ? `仅 ${cur ? cur.label : '当前账号'}` : '账号级（此处改全局默认）', accScope ? '' : 'global');
+    setTag('scopeTagSearch', accScope ? `仅「${cur ? cur.label : '该账号'}」` : '全局默认（可被账号覆盖）', accScope ? '' : 'global');
+    setTag('scopeTagTasks', accScope ? `任务开关仅「${cur ? cur.label : '该账号'}」` : '任务开关（全局）', accScope ? '' : 'global');
+    setTag('scopeTagBrowser', accScope ? `内核仅「${cur ? cur.label : '该账号'}」` : '浏览器内核（全局）', accScope ? '' : 'global');
+    setTag('scopeTagBrowserLocal', accScope ? `仅「${cur ? cur.label : '该账号'}」` : '账号级（此处改全局默认）', accScope ? '' : 'global');
   }
 
   function updateScopeBanner() {
     const host = $('scopeTip');
     if (!host) return;
-    const cur = currentAccount();
+    const cur = scopeAccount();
     if (S.settings.scope === 'global') {
-      host.innerHTML = `<div>正在修改<strong>全局默认设置</strong>。未设置独立覆盖的账号都会使用这里的值；在「仅当前账号」范围保存过的覆盖项不受影响。</div>`;
+      host.innerHTML = `<div>正在修改<strong>全局默认设置</strong>。未设置独立覆盖的账号都会使用这里的值；在「仅账号…」范围保存过的覆盖项不受影响。</div>`;
     } else if (!cur) {
-      host.innerHTML = `<div>还没有可用账号。请先在「账号管理」添加账号后再使用「仅当前账号」范围。</div>`;
+      host.innerHTML = `<div>还没有可用账号。请先在「账号管理」添加账号后再使用「仅账号…」范围。</div>`;
     } else {
       const ov = cur.overrides || {};
       const n = Object.values(ov).reduce((acc, sec) => acc + (sec && typeof sec === 'object' ? Object.keys(sec).length : 0), 0);
-      host.innerHTML = `<div>正在修改<strong>仅当前账号「${esc(cur.label)}」</strong>：只会把与全局不同的搜索、任务、浏览器参数存为该账号的独立覆盖（当前已有 ${n} 项覆盖）。<br><span class="muted-sm">标有「全局」的灰色项在此范围不可编辑，避免误改其它账号。立即生效的全局开关与数据维护仍在「全局默认」范围修改。</span></div>
+      host.innerHTML = `<div>正在修改<strong>仅账号「${esc(cur.label)}」</strong>：只会把与全局不同的搜索、任务、浏览器参数存为该账号的独立覆盖（当前已有 ${n} 项覆盖）。<br><span class="muted-sm">标有「全局」的灰色项在此范围不可编辑，避免误改其它账号。立即生效的全局开关与数据维护仍在「全局默认」范围修改。</span></div>
         ${n ? `<button type="button" class="btn sm" id="btnClearAccOverridesHere">清空本账号覆盖</button>` : ''}`;
       $('btnClearAccOverridesHere')?.addEventListener('click', async () => {
         const r = await confirmDialog({ title: `清空「${cur.label}」的全部独立覆盖？`, desc: '该账号将完全跟随全局默认设置。', confirmText: '清空覆盖' });
@@ -2371,7 +2416,7 @@
 
   function updateDirtyUI() {
     const dirty = !!S.settings.dirty;
-    const scopeText = S.settings.scope === 'global' ? '全局默认' : `仅当前账号（${currentAccount()?.label || '—'}）`;
+    const scopeText = S.settings.scope === 'global' ? '全局默认' : `仅账号「${scopeAccount()?.label || '—'}」`;
     if ($('dirtyHint')) $('dirtyHint').hidden = !dirty;
     if ($('dirtyHintText')) $('dirtyHintText').textContent = `保存范围：${scopeText} · 有未保存的修改`;
     if ($('savebarInfo')) {
@@ -2396,7 +2441,7 @@
       return;
     }
     const scope = S.settings.scope;
-    const cur = currentAccount();
+    const cur = scopeAccount();
     if (scope === 'account' && !cur) { toast('当前没有可保存的目标账号', 'error'); return; }
 
     const vals = readSettingsForm();
@@ -3163,24 +3208,34 @@
 
   /* ---------------- 事件绑定与启动 ---------------- */
 
-  async function changeSettingsScope(nextScope) {
-    if (nextScope === S.settings.scope) return;
+  async function changeSettingsScope(rawVal) {
+    const val = String(rawVal || 'global');
+    const nextScope = val.startsWith('acc:') ? 'account' : 'global';
+    const nextAccId = nextScope === 'account' ? val.slice(4) : null;
+    const curTargetId = S.settings.scope === 'account' ? scopeAccount()?.id : null;
+    if (nextScope === S.settings.scope && nextAccId === curTargetId) return;
     if (S.settings.dirty) {
       const r = await confirmDialog({
         title: '切换保存范围并放弃未保存修改？',
         desc: '全局与账号覆盖相互独立，切换后会重新载入目标范围已保存的设置值。',
         confirmText: '放弃并切换', cancelText: '留在当前范围',
       });
-      if (!r) { if ($('scopeSelect')) $('scopeSelect').value = S.settings.scope; return; }
+      if (!r) { updateScopeSelectLabel(); return; }
     }
     S.settings.scope = nextScope;
+    S.settings.scopeAccId = nextAccId;
     S.settings.dirty = false;
-    if ($('scopeSelect')) $('scopeSelect').value = nextScope;
+    updateScopeSelectLabel();
     populateSettingsForm();
   }
 
   function bindSettingsEvents() {
     $('scopeSelect')?.addEventListener('change', (e) => changeSettingsScope(e.target.value));
+    $('btnAccountSettings')?.addEventListener('click', () => {
+      const cur = currentAccount();
+      if (cur) openAccountSettings(cur.id);
+      else toast('还没有账号，请先添加账号', 'info');
+    });
     $('settingsForm')?.addEventListener('submit', (e) => { e.preventDefault(); saveSettingsForm(); });
     $('btnDirtySave')?.addEventListener('click', () => saveSettingsForm());
     const discard = () => { populateSettingsForm(); toast('已放弃未保存的修改，恢复到最近保存的值', 'info', { duration: 3500 }); };

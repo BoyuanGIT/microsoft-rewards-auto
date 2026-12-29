@@ -22,10 +22,10 @@
       </div>
 
       <div class="side-account-head">
-        <span class="side-label">当前账号</span>
+        <span class="side-label">账号速览 · 点选看数据</span>
         <button type="button" class="link-btn side-manage" id="sideManageLink" data-view-link="accounts">管理 ›</button>
       </div>
-      <div class="acc-tabs" id="accountTabs" role="group" aria-label="切换当前账号"></div>
+      <div class="acc-tabs" id="accountTabs" role="group" aria-label="查看指定账号的总览数据"></div>
 
       <nav class="side-nav" aria-label="功能页面">
         <button type="button" class="nav-btn active" data-view="dashboard" aria-current="page">
@@ -88,6 +88,7 @@
             <div class="head-actions">
               <button type="button" class="btn primary" id="btnRun">执行本账号</button>
               <button type="button" class="btn" id="btnRunAll">执行全部未完成</button>
+              <button type="button" class="btn" id="btnAccountSettings" title="调整只对当前这个账号生效的独立参数">此账号设置</button>
               <div class="menu-wrap" id="dashMoreWrap">
                 <button type="button" class="btn" id="btnDashMore" aria-haspopup="true" aria-expanded="false" aria-controls="dashMoreMenu">更多 ▾</button>
                 <div class="menu-pop" id="dashMoreMenu" role="menu" hidden>
