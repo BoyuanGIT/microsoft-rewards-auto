@@ -4,10 +4,10 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { WEB_DIR } from './paths.js';
+import { WEB_DIR, accountShotDir } from './paths.js';
 import {
   loadSettings, saveApplication, resolveAccountConfig, getAccounts, getAccount,
-  addAccount, updateAccount, removeAccount, saveAccountOverrides,
+  addAccount, updateAccount, removeAccount, restoreAccount, saveAccountOverrides,
   DEFAULT_APPLICATION, DEFAULT_ACCOUNT_OVERRIDES,
 } from './config.js';
 import { loadState, saveState, todayKey, dropStateCache } from './store.js';
@@ -552,7 +552,7 @@ export function createServer() {
       if (p === '/api/accounts/update' && req.method === 'POST') {
         const body = await readBody(req);
         if (!body.id) return json(res, 400, { ok: false, error: '缺少账号 id' });
-        const acc = updateAccount(body.id, body.patch || {});
+        const acc = updateAccount(body.id, body.patch || {}, { replaceOverrides: !!body.replaceOverrides });
         if (!acc) return json(res, 404, { ok: false, error: '账号不存在' });
         log.info(`账号 [${acc.label}] 设置已更新。`);
         broadcast('status', buildStatus());
@@ -571,6 +571,45 @@ export function createServer() {
         log.warn(`已删除账号 ${body.id}${body.deleteData ? '（含其登录数据）' : ''}。`);
         broadcast('status', buildStatus());
         return json(res, 200, { ok: true });
+      }
+
+      if (p === '/api/accounts/restore' && req.method === 'POST') {
+        const body = await readBody(req);
+        try {
+          const acc = restoreAccount(body.account);
+          log.info(`已恢复账号 [${acc.label}]（${acc.id}）。`);
+          broadcast('status', buildStatus());
+          return json(res, 200, { ok: true, data: acc });
+        } catch (err) {
+          return json(res, 400, { ok: false, error: err.message });
+        }
+      }
+
+      /* ---------------- 失败截图查看 ---------------- */
+      if (p === '/api/screenshot' && req.method === 'GET') {
+        const accId = String(url.searchParams.get('account') || '');
+        const rawFile = String(url.searchParams.get('file') || '');
+        if (!accId || !/^[a-zA-Z0-9_-]+$/.test(accId)) {
+          return json(res, 400, { ok: false, error: '账号参数不合法' });
+        }
+        const baseDir = path.resolve(accountShotDir(accId));
+        const baseName = path.basename(rawFile);
+        if (!baseName || baseName !== path.basename(path.basename(rawFile)) || !baseName.toLowerCase().endsWith('.png')) {
+          return json(res, 400, { ok: false, error: '截图文件名不合法' });
+        }
+        const file = path.resolve(baseDir, baseName);
+        if (path.dirname(file) !== baseDir) {
+          return json(res, 400, { ok: false, error: '截图路径不合法' });
+        }
+        if (!fs.existsSync(file)) {
+          return json(res, 404, { ok: false, error: '截图文件不存在（可能已被清理）' });
+        }
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Content-Length': fs.statSync(file).size,
+          'Cache-Control': 'no-store',
+        });
+        return res.end(fs.readFileSync(file));
       }
 
       /* ---------------- 执行控制 ---------------- */
@@ -1246,6 +1285,20 @@ export function createServer() {
           log.info(`已删除备份 ${name}`);
         }
         return json(res, 200, { ok: true });
+      }
+
+      // 预览已有备份文件（不重新上传）
+      if (p === '/api/backup/inspect' && req.method === 'GET') {
+        const name = sanitizeBackupName(url.searchParams.get('name'));
+        if (!name) return json(res, 400, { ok: false, error: '文件名非法' });
+        const file = path.join(backupDir(), name);
+        if (!fs.existsSync(file)) return json(res, 404, { ok: false, error: '备份文件不存在' });
+        try {
+          const prev = await inspectBackup(file);
+          return json(res, 200, { ok: true, data: { name, preview: prev } });
+        } catch (err) {
+          return json(res, 400, { ok: false, error: err.message });
+        }
       }
 
       // 上传备份文件（二进制），校验后返回预览

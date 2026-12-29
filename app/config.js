@@ -132,8 +132,8 @@ export function normalizeAccount(a) {
     enabled: a.enabled !== false,
     createdAt: a.createdAt || new Date().toISOString(),
     overrides: {
-      search: { ...DEFAULT_ACCOUNT_OVERRIDES.search, ...(a.overrides?.search || {}) },
-      tasks: { ...DEFAULT_ACCOUNT_OVERRIDES.tasks, ...(a.overrides?.tasks || {}) },
+      search: { ...(a.overrides?.search && typeof a.overrides.search === 'object' ? a.overrides.search : {}) },
+      tasks: { ...(a.overrides?.tasks && typeof a.overrides.tasks === 'object' ? a.overrides.tasks : {}) },
       // 缺省项继承全局 browser，不能在这里用写死的 msedge 兜底
       browser: { ...(a.overrides?.browser || {}) },
     },
@@ -262,13 +262,40 @@ export function addAccount(extra = {}) {
   return acc;
 }
 
-export function updateAccount(id, patch) {
+export function updateAccount(id, patch, { replaceOverrides = false } = {}) {
   const settings = loadSettings();
   const idx = settings.accounts.findIndex((a) => a.id === id);
   if (idx < 0) return null;
-  settings.accounts[idx] = normalizeAccount(deepMerge(settings.accounts[idx], patch));
+  let merged = deepMerge(settings.accounts[idx], patch || {});
+  if (replaceOverrides && patch && patch.overrides && typeof patch.overrides === 'object') {
+    const cleanOverrides = {};
+    for (const sec of ['search', 'tasks', 'browser']) {
+      const sub = patch.overrides[sec];
+      if (sub && typeof sub === 'object' && !Array.isArray(sub) && Object.keys(sub).length) {
+        cleanOverrides[sec] = { ...sub };
+      }
+    }
+    merged = { ...merged, overrides: cleanOverrides };
+  }
+  settings.accounts[idx] = normalizeAccount(merged);
   saveSettings(settings);
   return settings.accounts[idx];
+}
+
+/** 撤销软删除：仅当账号目录仍保留在磁盘上时把账号加回列表 */
+export function restoreAccount(savedAcc) {
+  if (!savedAcc || !savedAcc.id || !sanitizeId(savedAcc.id)) {
+    throw new Error('缺少有效的账号信息，无法恢复');
+  }
+  const settings = loadSettings();
+  const existing = settings.accounts.find((a) => a.id === savedAcc.id);
+  if (existing) return existing;
+  if (!fs.existsSync(accountDir(savedAcc.id))) {
+    throw new Error('该账号的本地数据目录已被删除，无法直接恢复；请重新添加账号并登录');
+  }
+  settings.accounts.push(normalizeAccount(savedAcc));
+  saveSettings(settings);
+  return settings.accounts[settings.accounts.length - 1];
 }
 
 export function removeAccount(id, { deleteData = false } = {}) {
