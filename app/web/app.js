@@ -1034,18 +1034,39 @@
     });
   }
 
-  function taskGroupsFor(cur) {
+  function streakItemDone(t) {
+    if (typeof t.done === 'boolean') return t.done;
+    const now = Number(t.now);
+    const max = Number(t.max);
+    if (t.now != null && t.max != null && Number.isFinite(now) && Number.isFinite(max) && max > 0) return now >= max;
+    const m = String(t.text || '').match(/(\d+)\s*\/\s*(\d+)/);
+    if (m) return Number(m[1]) >= Number(m[2]);
+    return false;
+  }
+
+  function sortTaskItems(items, skipList) {
+    const rank = (t) => (t.done ? 2 : (isSkippedTitle(t.title, skipList) ? 1 : 0));
+    return [...items].sort((a, b) => rank(a) - rank(b));
+  }
+
+  function taskGroupsFor(cur, skipList = S.status?.taskSkips || []) {
     const snap = cur?.snapshot || {};
+    const dailyItems = (snap.dailyTasks?.tasks || []).map((t) => ({ ...t, originType: 'daily' }));
+    const dailyTitles = new Set(dailyItems.map((t) => String(t.title || '').trim()));
+    const dashTasks = (snap.tasks || [])
+      .filter((t) => !dailyTitles.has(String(t.title || '').trim()))
+      .map((t) => ({ ...t, originType: 'task' }));
+    const dashOnly = dashTasks.length > 0 && dashTasks.every((t) => t.origin === 'dailyset');
     const groups = [
       {
         key: 'g-streaks', title: '每日签到与连续奖励',
-        items: (snap.streaks || []).map((t) => ({ ...t, originType: 'streak' })),
+        items: (snap.streaks || []).map((t) => ({ ...t, done: streakItemDone(t), originType: 'streak' })),
         hint: (snap.earnStreaks || []).length ? `${snap.earnStreaks.length} 项连签活动` : '',
       },
       {
         key: 'g-daily', title: '日常任务（积分赚取页）',
-        items: (snap.dailyTasks?.tasks || []).map((t) => ({ ...t, originType: 'daily' })),
-        hint: snap.dailyTasks?.counter || '',
+        items: dailyItems,
+        hint: snap.dailyTasks?.counter ? `进度 ${snap.dailyTasks.counter}` : '',
       },
       {
         key: 'g-quests', title: '探索与拼图任务',
@@ -1053,11 +1074,12 @@
         hint: '',
       },
       {
-        key: 'g-other', title: '其他奖励卡与活动',
-        items: (snap.tasks || []).map((t) => ({ ...t, originType: 'task' })),
+        key: 'g-other', title: dashOnly ? '仪表盘每日活动卡' : '其他奖励卡与活动',
+        items: dashTasks,
         hint: '',
       },
     ];
+    for (const g of groups) g.items = sortTaskItems(g.items, skipList);
     return groups.filter((g) => g.items.length > 0);
   }
 
@@ -1106,9 +1128,16 @@
     host.innerHTML = groups.map((g) => {
       const open = S.ui.taskOpenGroups.has(g.key);
       const doneCount = g.items.filter((t) => t.done).length;
+      const skipCount = g.items.filter((t) => !t.done && isSkippedTitle(t.title, skipList)).length;
+      const todoCount = g.items.length - doneCount - skipCount;
+      const countBadges = [
+        doneCount ? `<span class="badge ok">${doneCount} 已完成</span>` : '',
+        todoCount ? `<span class="badge warn">${todoCount} 待做</span>` : '',
+        skipCount ? `<span class="badge idle">${skipCount} 已跳过</span>` : '',
+      ].filter(Boolean).join('');
       return `<details class="task-group" data-tgroup="${esc(g.key)}" ${open ? 'open' : ''}>
         <summary>
-          <span class="tg-left"><span class="tg-chevron" aria-hidden="true"></span><span>${esc(g.title)}</span><span class="badge idle">${doneCount}/${g.items.length} 已完成</span></span>
+          <span class="tg-left"><span class="tg-chevron" aria-hidden="true"></span><span>${esc(g.title)}</span><span class="tg-badges">${countBadges}</span></span>
           <span class="tg-meta">${esc(g.hint || '')}</span>
         </summary>
         <div class="task-rows">${g.items.map((t) => taskRowHTML(t, cur, skipList)).join('')}</div>
@@ -1126,26 +1155,40 @@
   }
 
   function taskRowHTML(t, cur, skipList) {
-    const skipped = isSkippedTitle(t.title, skipList);
-    const dim = t.done || skipped;
+    const isDone = !!t.done;
+    const skipped = !isDone && isSkippedTitle(t.title, skipList);
+    const rowCls = isDone ? 'is-done' : skipped ? 'is-skipped' : 'is-todo';
     const href = t.href || '';
-    const isSearchBar = t.kind === 'searchbar' || /搜索栏/.test(t.title || '');
-    const prog = t.progress && t.progress !== '0/0' ? String(t.progress) : '';
-    const sub = [
-      t.done ? '<span>已完成</span>' : (prog ? `<span>进度 ${esc(prog)}</span>` : '<span>未完成</span>'),
-      skipped ? '<span class="badge idle sm-badge">已全局跳过</span>' : '',
-    ].filter(Boolean).join(' ');
-    return `<div class="task-row ${dim ? 'is-dim' : ''}">
+    const isSearchBar = !isDone && (t.kind === 'searchbar' || /搜索栏/.test(t.title || ''));
+    const progRaw = t.progress && t.progress !== '0/0' ? String(t.progress) : (t.text || '');
+    const prog = progRaw && !/^已完成$/.test(progRaw) ? progRaw : '';
+    const ptsNum = Number(t.points);
+    const hasPts = Number.isFinite(ptsNum) && ptsNum > 0;
+
+    const icons = {
+      done: '<svg class="task-status-icon is-ok" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="rgba(52,211,153,0.18)" stroke="currentColor" stroke-width="1.5"/><path d="M6.5 10.2l2.3 2.3 4.7-4.9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+      todo: '<svg class="task-status-icon is-todo" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.6"/><circle cx="10" cy="10" r="2.2" fill="currentColor"/></svg>',
+      skip: '<svg class="task-status-icon is-skip" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.5 2.2"/><path d="M6.5 13.5l7-7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+    };
+    const icon = isDone ? icons.done : skipped ? icons.skip : icons.todo;
+
+    const stateHtml = isDone
+      ? `<span class="task-state-ok">已完成${prog ? ` · ${esc(prog)}` : ''}</span>`
+      : skipped
+        ? `<span class="badge warn">已全局跳过 · 自动任务不做</span>${prog ? `<span class="muted-sm">${esc(prog)}</span>` : ''}`
+        : `<span class="task-state-todo">待完成</span>${prog ? `<span class="muted-sm">进度 ${esc(prog)}</span>` : ''}`;
+
+    return `<div class="task-row ${rowCls}">
       <div class="task-info">
-        <div class="task-title-line"><span>${esc(t.title || '未命名任务')}</span><span class="task-pts">+${fmtInt(t.points || 0)} 分</span></div>
-        <div class="task-sub">${sub}</div>
+        <div class="task-title-line">${icon}<span class="task-title-text">${esc(t.title || '未命名任务')}</span>${hasPts ? `<span class="task-pts">+${fmtInt(ptsNum)} 分</span>` : ''}</div>
+        <div class="task-sub">${stateHtml}</div>
       </div>
       <div class="task-actions">
         ${isSearchBar && !skipped ? `<button type="button" class="btn sm" data-tact="searchbar" data-title="${esc(t.title)}" title="打开窗口自动代点卡片并模拟输入">代做搜索栏</button>` : ''}
-        <button type="button" class="btn sm ghost" data-tact="open" data-href="${esc(href)}" data-title="${esc(t.title)}">打开</button>
-        ${skipped
+        <button type="button" class="btn sm ${isDone ? 'ghost' : ''}" data-tact="open" data-href="${esc(href)}" data-title="${esc(t.title)}">打开</button>
+        ${isDone ? '' : skipped
           ? `<button type="button" class="btn sm" data-tact="unskip" data-title="${esc(t.title)}">恢复自动</button>`
-          : `<button type="button" class="btn sm btn-skip" data-tact="skip" data-title="${esc(t.title)}" data-pts="${t.points || 0}">全局跳过</button>`}
+          : `<button type="button" class="btn sm btn-skip" data-tact="skip" data-title="${esc(t.title)}" data-pts="${hasPts ? ptsNum : ''}">全局跳过</button>`}
       </div>
     </div>`;
   }

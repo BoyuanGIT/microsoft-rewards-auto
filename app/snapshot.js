@@ -102,14 +102,19 @@ export function buildSnapshot(info, earn, extra = {}) {
   const rawStreaks = cut(src.streakCards, 12)
     .filter((c) => (c.title && String(c.title).trim()) || c.progressText || num(c.max) != null)
     .filter((c) => !isGhostStreak(c))
-    .map((c) => ({
-      // 标题优先用卡片自身标题（清洗掉混进来的进度文字），再回退到整卡正文
-      title: cleanStreakTitle(c.title) || titleFromText(c.fullText),
-      text: c.progressText || null,
-      now: num(c.now),
-      max: num(c.max),
-      points: num(c.points),
-    }))
+    .map((c) => {
+      const nowN = num(c.now);
+      const maxN = num(c.max);
+      return {
+        // 标题优先用卡片自身标题（清洗掉混进来的进度文字），再回退到整卡正文
+        title: cleanStreakTitle(c.title) || titleFromText(c.fullText),
+        text: c.progressText || null,
+        now: nowN,
+        max: maxN,
+        points: num(c.points),
+        done: nowN != null && maxN != null && maxN > 0 ? nowN >= maxN : null,
+      };
+    })
     .filter((c) => c.title && c.title !== '未命名打卡项');
 
   const earnItems = Array.isArray(earn?.items) ? earn.items.slice(0, 6).map((i) => ({

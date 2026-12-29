@@ -412,13 +412,24 @@ export async function inspect(page, opts = {}) {
           progressText,
           now: bar?.getAttribute('aria-valuenow') ?? null,
           max: bar?.getAttribute('aria-valuemax') ?? null,
-          points: num(spans.find((s) => /^\d+$/.test(s))),
+          points: (() => {
+            const plus = spans.find((s) => /\+\s*\d+/.test(s)) || (b.getAttribute('aria-label') || '').match(/\+\s*(\d+)/)?.[0];
+            if (plus) return num(plus);
+            const cand = [...b.querySelectorAll('span')]
+              .filter((el) => !el.closest('[role="progressbar"]'))
+              .filter((el) => /^\d+$/.test(txt(el)) && !/\d\s*\/\s*\d/.test(txt(el.parentElement || el)))
+              .map(txt);
+            return cand.length ? num(cand[cand.length - 1]) : null;
+          })(),
           fullText: txt(b) || textOf(b),
         };
       });
 
     function num(v) {
-      const n = Number(String(v ?? '').replace(/[^\d.-]/g, ''));
+      if (v == null || String(v).trim() === '') return null;
+      const s = String(v).replace(/[^\d.-]/g, '');
+      if (!/\d/.test(s)) return null;
+      const n = Number(s);
       return Number.isFinite(n) ? n : null;
     }
 
@@ -480,13 +491,15 @@ export async function inspect(page, opts = {}) {
         // 标题太短或就是区块名本身 -> 视为标题行，跳过
         if (!title || /^开始使用 Rewards$/.test(title) || /^到期日期/.test(title) || title.length < 3) continue;
 
+        const ariaTxt = el.getAttribute('aria-label') || card.getAttribute('aria-label') || '';
+        const ptsMatch = t.match(/\+\s*(\d+)/) || ariaTxt.match(/\+\s*(\d+)|(\d+)\s*积分/);
         out.push({
           origin,
           title,
           text: t.slice(0, 200),
           href: el.href || null,
           tag: el.tagName,
-          points: num((t.match(/\+\s*(\d+)/) || [])[1]),
+          points: ptsMatch ? num(ptsMatch[1] || ptsMatch[2]) : null,
           progress: pm ? `${pm[1]}/${pm[2]}` : null,
           progressDone: pm ? Number(pm[1]) : null,
           progressTotal: pm ? Number(pm[2]) : null,
@@ -905,7 +918,11 @@ export async function fetchQuests(page, opts = {}) {
         href: a.href,
         title: String(title).slice(0, 60),
         text: t.slice(0, 200),
-        points: (() => { const m = t.match(/\\+\\s*(\\d+)/); return m ? Number(m[1]) : null; })(),
+        points: (() => {
+          const m = t.match(/\\+\\s*([\\d,]+)/) || (a.getAttribute('aria-label') || '').match(/\\+\\s*([\\d,]+)|([\\d,]+)\\s*积分/);
+          const raw = m ? (m[1] || m[2] || m[3]) : null;
+          return raw != null ? Number(String(raw).replace(/,/g, '')) : null;
+        })(),
         progress: pm ? pm[1] + '/' + pm[2] : null,
         progressDone: done,
         progressTotal: total,
@@ -1022,7 +1039,11 @@ export async function fetchDailyTasks(page, opts = {}) {
         href,
         title: String(title).slice(0, 60),
         text: cardText.slice(0, 180),
-        points: (() => { const m = cardText.match(/\\+\\s*([\\d,]+)/); return m ? Number(m[1].replace(/,/g, '')) : null; })(),
+        points: (() => {
+          const m = cardText.match(/\\+\\s*([\\d,]+)/) || (a.getAttribute('aria-label') || '').match(/\\+\\s*([\\d,]+)|([\\d,]+)\\s*积分/);
+          const raw = m ? (m[1] || m[2] || m[3]) : null;
+          return raw != null ? Number(String(raw).replace(/,/g, '')) : null;
+        })(),
         // 「已完成」只在本卡范围内查找，避免被邻居污染
         done: /已完成/.test(cardText) || dayFull,
         // 注意：这里是拼给 new Function 的源码字符串，别用模板字符串，会被外层插值
