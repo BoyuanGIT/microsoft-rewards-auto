@@ -17,6 +17,7 @@ import {
   DATA_DIR, SETTINGS_FILE, LEGACY_CONFIG_FILE, ACCOUNTS_DIR,
   ensureDirs, accountDir, sanitizeId,
 } from './paths.js';
+import { stripLegacySearchKeys } from './searchdecide.js';
 
 /* ---------------- 默认值 ---------------- */
 
@@ -31,8 +32,7 @@ export const DEFAULT_APPLICATION = {
   },
   search: {
     enabled: true,
-    autoFillToCap: true,        // 自动刷到积分不再增长为止
-    maxSearches: 40,            // 安全上限
+    autoFillToCap: true,        // 自动刷到积分额度满或停滞挂起为止
     /*
      * 搜索间隔：8~15 秒。
      *
@@ -43,14 +43,6 @@ export const DEFAULT_APPLICATION = {
     minDelayMs: 8000,
     maxDelayMs: 15000,
     stopAfterNoGain: 3,         // 连续 N 次不增长即判定刷满
-    /*
-     * 以「积分明细」的差额为依据的补搜：
-     *   跑完还差几分（常见于入账延迟）→ 等一下 → 差额还在就再补一轮。
-     * 这比「积分不涨就停」可靠：明细是微软自己算的「今天已得 / 上限」。
-     */
-    refillRounds: 2,            // 一天内最多补搜几轮（含第一轮）
-    refillSettleMs: 40000,      // 发现差额后等多久再补（给延迟入账留时间）
-    settleMs: 45000,            // 收尾复核：差着时等多久再读一次明细
     verifyPoints: true,
     readNews: true,
     querySource: 'mixed',       // mixed | news | custom
@@ -83,6 +75,7 @@ export const DEFAULT_APPLICATION = {
     requireNetwork: true,     // 开跑前先探一次网，没网就等下次
     notify: true,             // 结束时弹系统通知
     notifyOnComplete: true,   // 全部完成也提醒一次（只提醒一次/天）
+    deadlineHour: 20,         // 每日兜底提醒小时（0–23）
   },
   advanced: {
     logRetentionDays: 14,
@@ -93,7 +86,7 @@ export const DEFAULT_APPLICATION = {
 };
 
 export const DEFAULT_ACCOUNT_OVERRIDES = {
-  search: { enabled: true, maxSearches: 40, mobileMode: false, querySource: 'mixed', customQueries: [] },
+  search: { enabled: true, mobileMode: false, querySource: 'mixed', customQueries: [] },
   tasks: { enabled: true, doDailySet: true, doDailyTasks: true, doQuests: true, claimPoints: true, visitEarnPage: true, doQuizzes: false, checkMobileApp: true },
   browser: { kind: 'msedge', headless: true, executablePath: '' },
 };
@@ -132,7 +125,7 @@ export function normalizeAccount(a) {
     enabled: a.enabled !== false,
     createdAt: a.createdAt || new Date().toISOString(),
     overrides: {
-      search: { ...(a.overrides?.search && typeof a.overrides.search === 'object' ? a.overrides.search : {}) },
+      search: stripLegacySearchKeys(a.overrides?.search && typeof a.overrides.search === 'object' ? a.overrides.search : {}),
       tasks: { ...(a.overrides?.tasks && typeof a.overrides.tasks === 'object' ? a.overrides.tasks : {}) },
       // 缺省项继承全局 browser，不能在这里用写死的 msedge 兜底
       browser: { ...(a.overrides?.browser || {}) },
@@ -152,6 +145,10 @@ export function normalizeApplication(source) {
   for (const key of Object.keys(app)) {
     if (!(key in DEFAULT_APPLICATION)) delete app[key];
   }
+  app.search = stripLegacySearchKeys(app.search);
+  delete app.search.refillRounds;
+  delete app.search.refillSettleMs;
+  delete app.search.settleMs;
   return app;
 }
 
@@ -187,7 +184,6 @@ export function loadSettings() {
       overrides: {
         search: {
           enabled: migrated.application.search.enabled,
-          maxSearches: migrated.application.search.maxSearches,
           mobileMode: migrated.application.search.mobileMode,
           querySource: migrated.application.search.querySource,
           customQueries: migrated.application.search.customQueries,
@@ -226,7 +222,6 @@ export function createAccountObject(existingAccounts = [], extra = {}) {
     overrides: {
       search: {
         enabled: app.search.enabled,
-        maxSearches: app.search.maxSearches,
         mobileMode: app.search.mobileMode,
         querySource: app.search.querySource,
         customQueries: app.search.customQueries,

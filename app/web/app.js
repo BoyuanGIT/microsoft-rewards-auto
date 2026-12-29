@@ -696,6 +696,9 @@
     const hasPair = h.pointsBefore != null && h.pointsAfter != null;
     const gain = hasPair ? Number(h.pointsAfter) - Number(h.pointsBefore) : null;
     if (failedTasks > 0) return { key: 'partial', label: `部分完成（${failedTasks} 项未生效）`, badge: 'warn' };
+    if (h.incomplete || h.searchIncomplete || (h.searchDetail?.panel?.cap && h.searchDetail.panel.earned < h.searchDetail.panel.cap)) {
+      return { key: 'partial', label: '部分完成（搜索未拿满）', badge: 'warn' };
+    }
     if (gain != null && gain <= 0) return { key: 'partial', label: '未加分（可能今日已做过）', badge: 'warn' };
     if (gain == null && !h.claimed && !h.searches) return { key: 'partial', label: '完成（积分未读到）', badge: 'idle' };
     return { key: 'success', label: '成功', badge: 'ok' };
@@ -763,6 +766,8 @@
     if (!ap) {
       if ($('autoOverview')) $('autoOverview').innerHTML = '<p class="muted-sm">正在读取后台托管状态…</p>';
       if ($('autoList')) $('autoList').innerHTML = '';
+      const navBadge = $('navApBadge');
+      if (navBadge) { navBadge.textContent = ''; navBadge.className = 'nav-ap-badge is-idle'; }
       return;
     }
     const enabled = ap.enabled !== false;
@@ -775,7 +780,11 @@
           ? '<span class="badge ok">今日全部完成</span> 所有启用的账号今日均已确认完成。'
           : `<span class="badge info">托管中</span> 启用账号完成 ${fmtInt(ap.complete)} / ${fmtInt(ap.total)}${ap.needCount ? `，待完成 ${fmtInt(ap.needCount)} 个` : ''}${ap.verifyCount ? `，待核验 ${fmtInt(ap.verifyCount)} 个` : ''}。`;
 
-    $('autoOverview').innerHTML = `
+    const net = ap.network;
+    const netNotice = net && net.online === false
+      ? `<div class="ap-net-notice ${net.recovering ? 'is-warn' : 'is-err'}">${esc(net.message || (net.recovering ? '网络恢复观察中，自动补跑暂缓' : '网络连接不可用，自动补跑暂缓'))}</div>`
+      : '';
+    $('autoOverview').innerHTML = `${netNotice}
       <div class="auto-progress-line"><span>${statusLine}</span><span class="muted-sm">每 ${fmtInt(ap.checkMinutes)} 分钟检查 · ${esc(checkedMin)}</span></div>
       <div class="auto-meta-line">
         <span>重试间隔 ${fmtInt(ap.retryMinutes)} 分钟</span>
@@ -784,13 +793,35 @@
       </div>
     `;
 
+    const tailQueue = Array.isArray(ap.tailQueue) ? ap.tailQueue : [];
+    const tailHost = $('autoTailSummary');
+    if (tailHost) {
+      tailHost.innerHTML = tailQueue.length ? `<div class="tail-summary">
+        <div class="tail-summary-title">待自动收尾（${tailQueue.length} 个账号）</div>
+        <ul class="tail-summary-list">${tailQueue.map((t) => {
+          const dueNum = t.dueAt != null && t.dueAt !== '' ? Number(t.dueAt) : NaN;
+          const dueMs = Number.isFinite(dueNum) ? dueNum : new Date(t.dueAt || '').getTime();
+          const diffMs = dueMs - Date.now();
+          const eta = Number.isFinite(diffMs) && diffMs >= 60000 ? `约 ${Math.ceil(diffMs / 60000)} 分钟后收尾` : '即将收尾';
+          return `<li>
+            <span class="tail-acc">${esc(t.label || t.accountId || '未命名账号')}</span>
+            <span class="tail-lack">差 ${fmtInt(t.lack)} 分</span>
+            <span class="tail-attempts">已用 ${t.attempts ?? 0}/${t.maxAttempts ?? '—'} 次</span>
+            <span class="tail-eta">${eta}</span>
+            ${t.reason ? `<span class="tail-reason">${esc(t.reason)}</span>` : ''}
+          </li>`;
+        }).join('')}</ul>
+      </div>` : '';
+    }
+
     const rows = ap.accounts || [];
     $('autoList').innerHTML = rows.length ? rows.map((r) => {
       const acc = accountsList().find((a) => a.id === r.id);
       const unlogged = acc && acc.account && acc.account.signedIn === false;
       let badge;
-      if (r.complete) badge = '<span class="badge ok">今日已完成</span>';
-      else if (r.running) badge = '<span class="badge info">执行中</span>';
+      if (r.running) badge = '<span class="badge info">执行中</span>';
+      else if (r.complete) badge = '<span class="badge ok">今日已完成</span>';
+      else if (r.tailPending) badge = `<span class="badge info">待收尾${r.tailLack ? `（差 ${r.tailLack} 分）` : ''}</span>`;
       else if (!acc || acc.enabled === false) badge = '<span class="badge idle">未启用</span>';
       else if (unlogged || r.blocked) badge = `<span class="badge warn">${unlogged ? '需登录' : '需处理'}</span>`;
       else if (r.verify) badge = '<span class="badge info">待核验</span>';
@@ -823,6 +854,41 @@
     $$('[data-ap-sweep]', $('autoList')).forEach((btn) => {
       btn.addEventListener('click', () => sweepAccount(btn.dataset.apSweep, btn));
     });
+
+    const navBadge = $('navApBadge');
+    const navBtn = $('btnNavAutopilot');
+    if (navBadge) {
+      const apRows = Array.isArray(ap.accounts) ? ap.accounts : [];
+      const blockedCount = apRows.filter((a) => a && a.blocked).length;
+      const pendingCount = apRows.filter((a) => a && !a.complete).length;
+      let text = '';
+      let cls = 'nav-ap-badge is-idle';
+      let title = '';
+      if (ap.network && ap.network.online === false) {
+        text = '!';
+        cls = 'nav-ap-badge is-offline';
+        title = '网络断开或恢复观察中，点击查看详情';
+      } else if (blockedCount > 0) {
+        text = String(blockedCount);
+        cls = 'nav-ap-badge is-alert';
+        title = '有账号需要人工处理（如重新登录），点击查看';
+      } else if (pendingCount > 0) {
+        text = String(pendingCount);
+        cls = 'nav-ap-badge is-pending';
+        title = `今日还有 ${pendingCount} 个账号未完成（点击查看）`;
+      } else if (enabled) {
+        text = '✓';
+        cls = 'nav-ap-badge is-ok';
+        title = '今日账号已全部完成，点击查看托管详情';
+      } else {
+        text = '';
+        cls = 'nav-ap-badge is-idle';
+        title = '自动托管已关闭，点击查看详情';
+      }
+      navBadge.textContent = text;
+      navBadge.className = cls;
+      if (navBtn) navBtn.title = title;
+    }
   }
 
   async function toggleAutopilot(enabled, sourceEl) {
@@ -892,6 +958,7 @@
     ensureCurrentAccount();
     const cur = currentAccount();
     if ($('headAccount')) $('headAccount').textContent = cur ? cur.label : '';
+    if ($('dashCurAccName')) $('dashCurAccName').textContent = cur && cur.label ? cur.label : '未选择';
     renderDashboardAlerts(cur);
     renderDashboardKpis(cur);
     renderRunLiveBanner();
@@ -945,10 +1012,9 @@
   }
 
   async function confirmCancelRun() {
-    const cur = accountsList().find((a) => a.id === S.status?.runningAccount);
     const r = await confirmDialog({
       title: '停止当前执行任务？',
-      desc: `将停止当前正在跑的账号${cur ? `（${cur.label}）` : ''}及后续排队批次；后台自动补跑会暂停 2 小时。已完成的积分与进度不会丢失。`,
+      desc: '将停止当前正在执行的账号及本次排队的后续批次（已完成的积分与进度保留）。后续自动巡检会按正常间隔继续未完成部分。',
       confirmText: '停止任务',
       cancelText: '继续执行',
       danger: true,
@@ -2210,16 +2276,14 @@
     { id: 'auto_check', sec: 'autopilot', key: 'checkMinutes', kind: 'number', scope: 'global', scale: 1, min: 1 },
     { id: 'auto_retry', sec: 'autopilot', key: 'retryMinutes', kind: 'number', scope: 'global', scale: 1, min: 1 },
     { id: 'auto_max', sec: 'autopilot', key: 'maxAttemptsPerDay', kind: 'number', scope: 'global', scale: 1, min: 1 },
+    { id: 'auto_deadlineHour', sec: 'autopilot', key: 'deadlineHour', kind: 'number', scope: 'global', scale: 1, min: 0, max: 23 },
     { id: 'search_enabled', sec: 'search', key: 'enabled', kind: 'check', scope: 'account' },
     { id: 'search_autoFill', sec: 'search', key: 'autoFillToCap', kind: 'check', scope: 'account' },
     { id: 'search_mobileMode', sec: 'search', key: 'mobileMode', kind: 'check', scope: 'account' },
     { id: 'search_verify', sec: 'search', key: 'verifyPoints', kind: 'check', scope: 'account' },
     { id: 'search_readNews', sec: 'search', key: 'readNews', kind: 'check', scope: 'account' },
-    { id: 'search_max', sec: 'search', key: 'maxSearches', kind: 'number', scope: 'account', scale: 1, min: 1 },
-    { id: 'search_refillRounds', sec: 'search', key: 'refillRounds', kind: 'number', scope: 'account', scale: 1, min: 1 },
     { id: 'search_minDelay', sec: 'search', key: 'minDelayMs', kind: 'number', scope: 'account', scale: 1000, min: 1 },
     { id: 'search_maxDelay', sec: 'search', key: 'maxDelayMs', kind: 'number', scope: 'account', scale: 1000, min: 1 },
-    { id: 'search_refillSettle', sec: 'search', key: 'refillSettleMs', kind: 'number', scope: 'account', scale: 1000, min: 0 },
     { id: 'search_querySource', sec: 'search', key: 'querySource', kind: 'select', scope: 'account' },
     { id: 'search_customQueries', sec: 'search', key: 'customQueries', kind: 'lines', scope: 'account' },
     { id: 'tasks_enabled', sec: 'tasks', key: 'enabled', kind: 'check', scope: 'account' },
@@ -3359,6 +3423,9 @@
   function bindGlobalEvents() {
     $$('.nav-btn[data-view]').forEach((btn) => {
       btn.addEventListener('click', () => switchView(btn.dataset.view));
+    });
+    $('btnNavAutopilot')?.addEventListener('click', () => {
+      switchView('dashboard'); setTimeout(() => { const el = $('autoCard'); if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'start' }); el.classList.remove('ap-flash'); void el.offsetWidth; el.classList.add('ap-flash'); } }, 80);
     });
     $$('[data-view-link]').forEach((btn) => {
       btn.addEventListener('click', () => switchView(btn.dataset.viewLink));

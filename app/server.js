@@ -24,11 +24,11 @@ import {
 } from './rewards.js';
 import { buildSnapshot, earnedTodayFromSnapshot } from './snapshot.js';
 import {
-  dayStatus, readDay, applyDay, holdAccount,
+  dayStatus, readDay, applyDay,
 } from './progress.js';
 import { resolveDay } from './day.js';
 import { runExclusive, serialState, channelState } from './serial.js';
-import { searchCapFor, dailySearchLimitFor } from './levels.js';
+import { searchCapFor } from './levels.js';
 import { autopilotStatus, sweep, holdAll, restartAutopilot } from './autopilot.js';
 import { launchBrowser, getPage } from './browser.js';
 import { completeSearchBarTask } from './searchbar.js';
@@ -220,9 +220,8 @@ export function buildAccountStatus(accountId) {
       searchCap: searchCap ? { level: searchCap.level, points: searchCap.points, searches: searchCap.searches } : null,
       /** 今天搜索阶段累计确认到的积分（跨多次运行累加） */
       searchGain: Math.max(0, Number(tp.stages?.search?.gained) || 0),
-      /** 今天累计搜索次数（跨多次运行累加）与全天安全上限 */
+      /** 今天累计搜索次数（跨多次运行累加） */
       searchesToday: Math.max(0, Number(tp.stages?.search?.performed) || 0),
-      searchDailyLimit: level ? dailySearchLimitFor(level) : null,
       /** 「积分明细」里的今日搜索 x/y（最近一次运行/刷新时读到的） */
       searchProgress: st.snapshot?.searchProgress || null,
       /**
@@ -675,12 +674,6 @@ export function createServer() {
         const ok = cancelRun();
         // 关键：同时叫停整批。否则当前账号一停，循环里的下一个账号就接着开跑了
         requestBatchStop();
-        /*
-         * 后台自动补跑也要一起停 2 小时，否则本轮结束后它会把同一个账号
-         * 又拉起来，用户的「停止」等于没按。手动补跑会清掉这个暂停。
-         */
-        holdAll(120 * 60 * 1000);
-        if (acc) holdAccount(acc, 120 * 60 * 1000);
         if (wasRunning && acc) {
           /*
            * 有些步骤天生没法中途打断（Playwright 的 click / waitForFunction 一进去
@@ -696,8 +689,8 @@ export function createServer() {
         return json(res, 200, {
           ok: ok || wasRunning,
           message: wasRunning
-            ? '已请求停止（整批一起停，后台自动补跑暂停 2 小时）'
-            : '当前没有正在执行的任务',
+            ? '已请求停止本轮任务及排队批次，后续正常巡检仍会继续'
+            : '已请求停止本次排队批次（当前没有正在执行的任务），后续正常巡检仍会继续',
         });
       }
 

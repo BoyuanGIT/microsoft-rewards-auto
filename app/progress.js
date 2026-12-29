@@ -46,6 +46,7 @@ function fresh() {
     at: null,
     doneTasks: [],
     stages: {},
+    tail: { pending: false, lack: 0, earned: null, cap: null, attempts: 0, dueAt: null, exhausted: false },
     searches: 0,
     attempts: 0,
     lastAttemptAt: null,
@@ -185,6 +186,8 @@ export function dayStatus(accountId) {
     stages: p.stages || {},
     doneTasks: p.doneTasks || [],
     completeAt: p.completeAt || null,
+    tail: p.tail || null,
+    tailPending: !!p.tail?.pending,
   };
 }
 
@@ -321,6 +324,94 @@ export function resetToday(accountId) {
  */
 export function holdAccount(accountId, ms) {
   return write(accountId, { holdUntil: Date.now() + Math.max(0, ms) });
+}
+
+/* ---------------- 搜索收尾队列 ---------------- */
+
+/** 标记搜索有差额，进入收尾队列（穿插其他任务或稍后补搜） */
+export function setTailPending(accountId, { lack, earned = null, cap = null, dueAt = null, reason = '' } = {}) {
+  const cur = readDay(accountId);
+  const l = Math.max(0, Number(lack) || 0);
+  return write(accountId, {
+    tail: {
+      pending: true,
+      lack: l,
+      earned,
+      cap,
+      attempts: Number(cur.tail?.attempts) || 0,
+      dueAt: dueAt || Date.now() + 180000,
+      exhausted: false,
+      reason,
+      updatedAt: new Date().toISOString(),
+    },
+    stages: {
+      ...(cur.stages || {}),
+      search: { ...(cur.stages?.search || {}), tailPending: true, lack: l },
+    },
+  });
+}
+
+/** 清除收尾标记（搜索已拿满或确认解决） */
+export function clearTailPending(accountId) {
+  const cur = readDay(accountId);
+  return write(accountId, {
+    tail: { ...(cur.tail || {}), pending: false, exhausted: false, lack: 0, updatedAt: new Date().toISOString() },
+    stages: {
+      ...(cur.stages || {}),
+      search: { ...(cur.stages?.search || {}), tailPending: false },
+    },
+  });
+}
+
+/** 记录一次收尾结果：resolved 清除；断网不耗次数；其余累计收尾次数 */
+export function noteTailOutcome(accountId, { networkInterrupted = false, resolved = false, delayMs = 180000, maxAttempts = 2 } = {}) {
+  if (resolved) {
+    clearTailPending(accountId);
+    return readDay(accountId).tail;
+  }
+  const cur = readDay(accountId);
+  if (networkInterrupted) {
+    write(accountId, {
+      tail: {
+        ...(cur.tail || { lack: 0 }),
+        pending: true,
+        dueAt: Date.now() + delayMs,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+    return readDay(accountId).tail;
+  }
+  const attempts = (cur.tail?.attempts || 0) + 1;
+  const patch = {
+    tail: {
+      ...(cur.tail || { lack: 0 }),
+      attempts,
+      updatedAt: new Date().toISOString(),
+    },
+  };
+  if (attempts >= maxAttempts) {
+    patch.tail.pending = false;
+    patch.tail.exhausted = true;
+    patch.tail.dueAt = null;
+    patch.stages = {
+      ...(cur.stages || {}),
+      search: { ...(cur.stages?.search || {}), tailPending: false },
+    };
+  } else {
+    patch.tail.pending = true;
+    patch.tail.dueAt = Date.now() + delayMs;
+  }
+  write(accountId, patch);
+  return readDay(accountId).tail;
+}
+
+/** 退还一次自动尝试次数（例如实际未开跑就被打断） */
+export function refundAttempt(accountId, prevLastAttemptAt = null) {
+  const cur = readDay(accountId);
+  return write(accountId, {
+    attempts: Math.max(0, (cur.attempts || 0) - 1),
+    lastAttemptAt: prevLastAttemptAt || null,
+  });
 }
 
 export { resolveDay };

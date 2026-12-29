@@ -37,24 +37,6 @@ export function searchCapFor(level) {
 }
 
 /**
- * 全天的搜索次数安全上限。
- *
- * 为什么需要它：`search.maxSearches` 只限制**单次运行**，而后台自动补跑一天最多
- * 会把一个账号拉起 3 次 —— 理论上一整天可以对同一个账号搜 120 次。
- * 那既没有意义（额度早就满了），也是不必要的风控暴露。
- *
- * 取值：额度的 2 倍（留出「搜索没被计入 / 延迟入账」的余量），金牌 40 次、
- * 银牌 20 次、会员 10 次；下限 12 次，避免低等级账号被卡得太死。
- *
- * @param {string} level 徽章文案
- * @returns {number} 全天允许的最大搜索次数
- */
-export function dailySearchLimitFor(level) {
-  const cap = searchCapFor(level);
-  return Math.max(12, cap.searches * 2);
-}
-
-/**
  * 依据「今天已经靠搜索拿到多少分」推算还要搜几次
  * @param {string} level
  * @param {number} gained 今天搜索阶段已确认的积分（可为 0）

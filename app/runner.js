@@ -9,19 +9,21 @@ import { launchBrowser, closeBrowser, getPage, readAccountName, screenshot } fro
 import {
   inspect, analyzeQuota, bingPoints, DASHBOARD,
   readEarnStreaks, fetchDailyTasks, fetchQuests, readPointsDetail, openEarn,
+  verifyBingSession,
 } from './rewards.js';
 import { runSearches } from './search.js';
-import { searchCapFor, dailySearchLimitFor } from './levels.js';
+import { searchCapFor } from './levels.js';
 import { doAllDashboardTasks, doDailyTasks, doQuests, doQuizzes, claimPoints, checkMobileApp } from './tasks.js';
-import { buildSnapshot } from './snapshot.js';
+import { buildSnapshot, makeTodayPoints } from './snapshot.js';
 import {
   readDay, applyDay, noteBlocker, doneKeySet, markTaskDone, markStage, addAttempt,
+  setTailPending, clearTailPending, refundAttempt,
 } from './progress.js';
 import { resolveDay } from './day.js';
 import { runExclusive } from './serial.js';
 import { loadState, saveState, rollDay, addHistory, todayKey } from './store.js';
-import { checkNetwork } from './net.js';
-import { requestCancel, resetCancel, isCancelRequested, sleepCancelable } from './cancel.js';
+import { checkNetwork, isOfflineError } from './net.js';
+import { requestCancel, resetCancel, isCancelRequested } from './cancel.js';
 import { isLoggingIn } from './locks.js';
 
 let running = false;
@@ -122,20 +124,25 @@ async function runOnceInner(opts = {}) {
   const resumeEnabled = opts.resume !== false;
   const skipTitles = resumeEnabled ? doneKeySet(accountId) : new Set();
   const prevProgress = readDay(accountId);
-  // 手动执行不占用「后台自动执行」的当日重试预算
-  if (trigger !== 'manual') addAttempt(accountId);
+  const prevLastAttemptAt = prevProgress.lastAttemptAt || null;
+  const tailOnly = opts.tailOnly === true;
+  let attemptAdded = false;
 
   const prefix = `[${account.label || accountId}]`;
   log.info('════════════════════════════════════════');
-  log.info(`${prefix} 开始执行自动签到（触发方式：${triggerLabel(trigger)}）`);
-  if (skipTitles.size) {
-    log.info(`${prefix} 断点续跑：今天已确认完成 ${skipTitles.size} 项，本次跳过它们，其余继续`);
-  } else if (prevProgress.attempts > 1) {
-    log.info(`${prefix} 今天已自动尝试 ${prevProgress.attempts - 1} 次，本次继续未完成的部分`);
+  log.info(`${prefix} ${tailOnly ? '开始搜索挂起收尾（轻量补搜 + 复核）' : `开始执行自动签到（触发方式：${triggerLabel(trigger)}）`}`);
+  if (!tailOnly) {
+    if (skipTitles.size) {
+      log.info(`${prefix} 断点续跑：今天已确认完成 ${skipTitles.size} 项，本次跳过它们，其余继续`);
+    } else if (prevProgress.attempts > 0) {
+      log.info(`${prefix} 今天已自动尝试 ${prevProgress.attempts} 次，本次继续未完成的部分`);
+    }
   }
   log.info('════════════════════════════════════════');
 
-  saveState(accountId, { lastResult: 'running', lastRun: startedAt.toISOString() });
+  if (!tailOnly) {
+    saveState(accountId, { lastResult: 'running', lastRun: startedAt.toISOString() });
+  }
 
   const record = {
     accountId,
@@ -153,6 +160,38 @@ async function runOnceInner(opts = {}) {
     mobileApp: null,
     message: '',
     signedIn: false,
+    searchVerified: false,
+    tailPanelRead: false,
+  };
+
+  // tailOnly 返回平铺 record（autopilot 直接读 rec.status / rec.searchVerified / rec.networkOffline），
+  // 不写 lastResult、不进历史、不写 blocker。
+  const finishTail = (extra = {}) => {
+    Object.assign(record, extra);
+    record.endedAt = new Date().toISOString();
+    return { ...record };
+  };
+  const finish = () => {
+    if (record.networkInterrupted) {
+      if (isCancelRequested() || record.status === 'cancelled') {
+        record.status = 'cancelled';
+        record.message = '任务已被手动取消';
+      } else {
+        record.status = 'failed';
+        record.message = '网络中断，本次执行已提前中止（不计自动尝试次数，网络恢复后自动继续）';
+      }
+      record.networkOffline = true;
+      record.networkInterrupted = true;
+      if (trigger !== 'manual' && attemptAdded) {
+        refundAttempt(accountId, prevLastAttemptAt);
+        attemptAdded = false;
+      }
+    }
+    if (tailOnly) return finishTail();
+    return finalize(record, accountId, {
+      // 断网不写 noteBlocker：避免把 state 压成持久 blocker 阻断网络恢复后的自动补跑
+      skipBlocker: !!record.networkInterrupted || !!record.networkOffline,
+    });
   };
 
   let step = 'launch';
@@ -178,7 +217,13 @@ async function runOnceInner(opts = {}) {
       record.status = 'failed';
       record.message = msg;
       record.networkOffline = true;
-      return finalize(record, accountId);
+      return finish();
+    }
+
+    // 预检通过后才计一次自动尝试（预检断网本来就不扣次数；手动执行与 tailOnly 不占预算）
+    if (!tailOnly && trigger !== 'manual') {
+      addAttempt(accountId);
+      attemptAdded = true;
     }
 
     /*
@@ -205,11 +250,13 @@ async function runOnceInner(opts = {}) {
        * 未登录是「需要人来处理」的状态：写进进度后，后台自动补跑不会再一遍遍
        * 开浏览器白跑，只会在通知里提醒你去登录。
        */
-      noteBlocker(accountId, {
-        reason: '未登录（点该账号的「登录」即可）',
-        signedIn: false,
-      });
-      return finalize(record, accountId);
+      if (!tailOnly) {
+        noteBlocker(accountId, {
+          reason: '未登录（点该账号的「登录」即可）',
+          signedIn: false,
+        });
+      }
+      return finish();
     }
     log.success(`${prefix} 登录状态正常（Rewards 账号：${loginInfo.level || '已登录'}）。`);
 
@@ -248,180 +295,232 @@ async function runOnceInner(opts = {}) {
 
     if (isCancelRequested()) throw new Error('cancelled');
 
-    // ---------- 4. 执行搜索 ----------
+    // 同步搜索阶段标记、收尾挂起标记、day 状态与快照中的搜索进度
+    const updateTailStage = (p, sres, verified, todayTotal) => {
+      const prevSearch = readDay(accountId).stages?.search || {};
+      markStage(accountId, 'search', {
+        ...prevSearch, done: !!verified, verified: !!verified,
+        tailPending: verified ? false : prevSearch.tailPending,
+        panel: p || prevSearch.panel || null,
+        performed: (Number(prevSearch.performed) || 0) + (Number(sres?.performed) || 0),
+        gained: (Number(prevSearch.gained) || 0) + (Number(sres?.gained) || 0),
+      });
+      if (verified) clearTailPending(accountId);
+      if (p && Number(p.cap) > 0) {
+        const resolution = resolveDay({
+          cfg, prev: readDay(accountId),
+          observation: { scope: ['search'], search: { earned: Number(p.earned) || 0, cap: Number(p.cap) }, source: 'tail' },
+        });
+        applyDay(accountId, { resolution, source: 'tail-panel', signedIn: true });
+      }
+      const st = loadState(accountId);
+      if (st.snapshot && p) {
+        const tp = makeTodayPoints(todayTotal);
+        saveState(accountId, {
+          snapshot: {
+            ...st.snapshot,
+            searchProgress: { earned: Number(p.earned) || 0, cap: Number(p.cap) || 0 },
+            ...(tp ? { todayPoints: tp } : {}),
+          },
+        });
+      }
+    };
+
+    // ---------- tailOnly：挂起收尾轻量分支（不计尝试、不进历史、不改 lastResult） ----------
+    if (tailOnly) {
+      step = 'tail-session-check';
+      const sess = await verifyBingSession(page, { rewardsPoints: info.rawPoints }).catch(() => null);
+      if (!sess || sess.mismatch || sess.status !== 'ok') {
+        log.error(`${prefix} 会话与账号不一致（${sess?.reason || '无法确认会话'}），收尾未执行。`);
+        return finishTail({
+          status: 'failed', searchVerified: false, tailPanelRead: false,
+          message: '会话与账号不一致，收尾未执行',
+        });
+      }
+      step = 'tail-panel';
+      const d0 = await readPointsDetail(page).catch(() => null);
+      const earned0 = Number(d0?.searchEarned);
+      const cap0 = Number(d0?.searchCap);
+      if (d0?.ok && cap0 > 0 && earned0 >= cap0) {
+        updateTailStage(accountId, cfg, {
+          earned: earned0, cap: cap0, verified: true, todayTotal: d0.todayTotal ?? null,
+        }, { performed: 0, gained: 0 }, true, d0.todayTotal);
+        log.success(`${prefix} 收尾核验：今日搜索积分已满（${earned0}/${cap0} 分）`);
+        return finishTail({
+          status: 'ok', searchVerified: true, tailPanelRead: true,
+          message: '收尾核验：今日搜索积分已满',
+        });
+      }
+      if (!d0?.ok || !(cap0 > 0)) {
+        const offline0 = isOfflineError(d0?.reason || '');
+        return finishTail({
+          status: isCancelRequested() ? 'cancelled' : 'failed',
+          ...(offline0 ? { networkOffline: true, networkInterrupted: true } : {}),
+          message: `收尾未读到积分明细（${d0?.reason || '未知原因'}），未执行补搜`,
+        });
+      }
+      const lack0 = cap0 - earned0;
+      const n = Math.ceil(lack0 / 3);
+      log.info(`${prefix} 挂起收尾：还差 ${lack0} 分，补搜 ${n} 次后复核`);
+      const sres = await runSearches(page, cfg, {
+        dailyCap: searchCapFor(info.level), targetCount: n, maxSearches: n,
+      });
+      record.searches = sres.performed || 0;
+      const d1 = await readPointsDetail(page).catch(() => null);
+      const cap1 = Number(d1?.searchCap);
+      const earned1 = Number(d1?.searchEarned);
+      const tailPanelRead = !!(d1?.ok && cap1 > 0);
+      const searchVerified = !!(tailPanelRead && earned1 >= cap1);
+      const panel1 = tailPanelRead
+        ? { earned: earned1, cap: cap1, verified: searchVerified, todayTotal: d1.todayTotal ?? null }
+        : (sres.panel || null);
+      record.searchDetail = {
+        queries: (sres.queries || []).slice(0, 100),
+        stoppedBy: sres.stoppedBy,
+        gained: Math.max(0, Number(sres.gained) || 0),
+        pointsBefore: sres.pointsBefore ?? null,
+        pointsAfter: sres.pointsAfter ?? null,
+        failed: sres.failed || 0,
+        panel: panel1,
+        cap: searchCapFor(info.level),
+      };
+      updateTailStage(accountId, cfg, panel1, sres, searchVerified, d1?.todayTotal);
+      if (sres.sessionMismatch) {
+        record.sessionMismatch = true;
+        record.incomplete = true;
+        record.sessionMismatchReason = sres.sessionMismatchReason || '收尾补搜检测到会话不一致';
+      }
+      const cancelled = isCancelRequested() || sres.stoppedBy === 'cancelled';
+      const netInt = sres.networkInterrupted || sres.stoppedBy === 'network-offline'
+        || (!tailPanelRead && isOfflineError(d1?.reason || ''));
+      const status = cancelled ? 'cancelled' : (netInt ? 'failed' : 'ok');
+      let msg = `挂起收尾补搜 ${record.searches} 次，`
+        + (tailPanelRead
+          ? (searchVerified ? `搜索积分已满（${earned1}/${cap1} 分）` : `仍差 ${Math.max(0, cap1 - earned1)} 分（${earned1}/${cap1}）`)
+          : '复核明细未读到');
+      if (cancelled) msg = '任务已被手动取消';
+      else if (netInt) msg = '网络中断，本次执行已提前中止（不计自动尝试次数，网络恢复后自动继续）';
+      log.info(`${prefix} ${msg}`);
+      return finishTail({
+        status,
+        ...(netInt ? { networkOffline: true, networkInterrupted: true } : {}),
+        searchVerified,
+        tailPanelRead,
+        message: msg,
+      });
+    }
+
+    // ---------- 4. 执行搜索（按明细差额单次执行，无 2 倍安全上限与补搜循环） ----------
     const searchCfg = cfg.search || {};
-    // 搜索阶段若判定断网，后续任务阶段不再尝试（否则每个阶段都要白等一次超时）
     let networkOffline = false;
+    let searchDeferred = false;
+    let searchTailNote = '';
     if (searchCfg.enabled !== false) {
       step = 'search';
       log.step(`${prefix} [3/6] 开始自动搜索赚取积分…`);
-
-      /*
-       * 额度判定全部交给 runSearches：它会先打开「积分明细」读
-       * 「必应搜索 x/y」（今天已得 / 今日上限），按真实剩余额度决定搜几次。
-       * 这里的等级额度只作为拿不到明细时的兜底和日志参考。
-       */
       const cap = searchCapFor(info.level);
-      /** 发现差额后先等一会儿再补：给延迟入账留时间，避免白搜 */
-      const settleMs = Math.max(0, Number(searchCfg.refillSettleMs ?? 40000));
-      log.info(
-        `${prefix} 搜索额度参考：${cap.level} ${cap.points} 分/天（约 ${cap.searches} 次）`
-        + '，实际以「积分明细」为准',
-      );
-
-      {
-        const prevSearch = readDay(accountId).stages?.search || null;
-        const alreadyGained = Number(prevSearch?.gained) > 0 ? Number(prevSearch.gained) : 0;
-        /*
-         * 今天已经搜过多少次（跨多次运行累加）。
-         * 只有 gained 累加、performed 不累加时，界面上会出现「今天 +60 分、搜索 0 次」
-         * 这种自相矛盾的读数，全天次数上限也就没有依据。
-         */
-        const performedBefore = Math.max(0, Number(prevSearch?.performed) || 0);
-        const dailyLimit = dailySearchLimitFor(info.level);
-        const budget = Math.max(0, dailyLimit - performedBefore);
-        if (performedBefore > 0) {
-          log.info(`${prefix} 今天已搜索 ${performedBefore} 次，全天安全上限 ${dailyLimit} 次，本次最多再搜 ${budget} 次`);
-        }
-        const explicitTarget = quota.searchNeed && quota.searchTotal > 1 ? quota.searchNeed : 0;
-
-        /*
-         * 搜索阶段：按「积分明细」的差额补，而不是一轮了事。
-         *
-         * 为什么需要补轮：明细会滞后入账，一轮跑完常常只差 3~6 分（1~2 次）。
-         * 以前这种「差一点点」会直接收尾，如果收尾时又没读明细，就被判成
-         * 「已完成」——于是概览显示完成、实际还差几次，只能靠手动补。
-         * 现在把明细当补搜依据：还差就再补一轮，最多 refillRounds 轮。
-         */
-        const maxRounds = Math.max(1, Number(searchCfg.refillRounds ?? 2));
-        let performed = 0;
-        let gained = 0;
-        let panel = null;
-        let lastRes = null;
-        let stoppedBy = 'unknown';
-
-        for (let round = 1; round <= maxRounds; round++) {
-          if (isCancelRequested()) throw new Error('cancelled');
-
-          /*
-           * 全天次数上限：额度满了再搜没有任何收益，只会让账号看起来「一整天都在搜」。
-           * 上限按等级算（金牌 40 次），留足了「没被计入 / 延迟入账」的余量。
-           */
-          if (performed >= budget) {
-            log.warn(
-              `${prefix} 今天的搜索次数已达全天安全上限（${performedBefore + performed}/${dailyLimit} 次），跳过搜索。`
-              + (budget === 0 ? '' : ' 若额度还没满，明天会自动接着补。'),
-            );
-            stoppedBy = 'daily-limit';
-            break;
+      log.info(`${prefix} 搜索额度参考：${cap.level} ${cap.points} 分/天（约 ${cap.searches} 次），按明细差额搜索`);
+      const prevSearch = readDay(accountId).stages?.search || null;
+      const alreadyGained = Number(prevSearch?.gained) > 0 ? Number(prevSearch.gained) : 0;
+      const performedBefore = Math.max(0, Number(prevSearch?.performed) || 0);
+      const initDetail = await readPointsDetail(page).catch(() => null);
+      let panel = (initDetail?.ok && Number(initDetail.searchCap) > 0)
+        ? {
+            earned: Number(initDetail.searchEarned) || 0,
+            cap: Number(initDetail.searchCap),
+            verified: Number(initDetail.searchEarned) >= Number(initDetail.searchCap),
+            todayTotal: initDetail.todayTotal ?? null,
           }
+        : null;
+      let targetCount = 0;
+      let detailFull = false;
+      if (panel) {
+        detailFull = panel.earned >= panel.cap;
+        const lack = detailFull ? 0 : panel.cap - panel.earned;
+        targetCount = lack > 0 ? Math.ceil(lack / 3) : 0;
+      } else {
+        const quotaSearchDone = Number(quota.items.find((it) => it.kind === 'search')?.done);
+        const estEarned = alreadyGained > 0
+          ? alreadyGained
+          : (Number.isFinite(quotaSearchDone) ? quotaSearchDone * 3 : 0);
+        const lack = Math.max(0, cap.points - estEarned);
+        targetCount = lack > 0 ? Math.min(cap.searches, Math.ceil(lack / 3)) : 0;
+        log.warn(`${prefix} 未读到「积分明细」，保守估算目标 ${targetCount} 次（不超过 ${cap.searches} 次）`);
+      }
 
-          // 上一轮已经确认拿满，不必再开一轮
-          if (panel && panel.cap && panel.earned >= panel.cap) break;
-
-          const sres = await runSearches(page, cfg, {
-            // 只有第一轮用显式的额度卡片数字；补轮由 runSearches 内部按明细算
-            targetCount: round === 1 ? explicitTarget : 0,
-            dailyCap: cap,
-            // 硬性预算：本轮最多还能搜几次
-            maxSearches: Math.max(1, budget - performed),
-          });
-          performed += sres.performed;
-          gained += Math.max(0, Number(sres.gained) || 0);
-          lastRes = sres;
-          stoppedBy = sres.stoppedBy;
-          if (sres.panel) panel = sres.panel;
-          if (sres.sessionMismatch) {
-            /*
-             * 运行中才发现的串号（起始验证通过、随后页头变了，或积分读数显示是别的账号）：
-             * 立刻记成不一致并停止，不打“完成”标签，也不继续后面用错会话。
-             */
-            record.searches = performed;
-            record.sessionMismatch = true;
-            record.sessionMismatchReason = sres.sessionMismatchReason || '搜索过程中检测到必应会话与本账号不一致';
-            saveState(accountId, {
-              sessionCheck: {
-                status: 'mismatch', mismatch: true, reason: record.sessionMismatchReason,
-                at: new Date().toISOString(),
-              },
-            });
-            throw new Error(`搜索过程中检测到必应会话与本账号不一致（${record.sessionMismatchReason}）。已停止，不再继续搜索或执行后续任务；请点「重置登录」→「登录」，用本账号重新登录后再试。`);
-          }
-
-          if (sres.stoppedBy === 'cancelled') {
-            log.warn(`${prefix} 搜索已按请求中断（完成 ${performed} 次），后续任务阶段不再执行。`);
-            throw new Error('cancelled');
-          }
-          if (sres.stoppedBy === 'network-offline') {
-            networkOffline = true;
-            record.networkOffline = true;
-            log.error(`${prefix} 搜索因网络中断提前结束（成功 ${performed} 次，失败 ${sres.failed || 0} 次）。`);
-            break;
-          }
-          if (sres.noCredit) {
-            record.searchNotCredited = true;
-            log.warn(`${prefix} ⚠ 搜索没有被计入（积分明细没涨）：这个浏览器配置里的必应会话可能登录的是另一个账号。`);
-            log.warn(`${prefix}   请在控制台对该账号点「登录本账号」，确认必应首页右上角显示的是本账号，再重跑。`);
-            break;
-          }
-
-          const full = !!(panel && panel.cap && panel.earned != null && panel.earned >= panel.cap);
-          if (full) {
-            log.success(
-              round > 1
-                ? `${prefix} 补搜后搜索额度已拿满（${panel.earned}/${panel.cap} 分）。`
-                : `${prefix} 搜索完成并确认拿满（${panel.earned}/${panel.cap} 分，共 ${performed} 次）。`,
-            );
-            break;
-          }
-
-          if (!panel || !panel.cap) {
-            log.warn(`${prefix} 没读到「积分明细」，无法确认搜索是否拿满（等级额度 ${cap.points} 分仅作参考）。`);
-            break;
-          }
-
-          const lack = panel.cap - panel.earned;
-          if (round >= maxRounds) {
-            log.warn(
-              `${prefix} 已补搜 ${round} 轮，明细仍差 ${lack} 分（${panel.earned}/${panel.cap}）。`
-              + '先收尾，下一轮自动补跑会接着补。',
-            );
-            break;
-          }
-
-          log.info(
-            `${prefix} 搜索明细 ${panel.earned}/${panel.cap} 分，还差 ${lack} 分`
-            + `（约 ${Math.ceil(lack / 3)} 次），${Math.round(settleMs / 1000)} 秒后补搜…`,
-          );
-          if (!(await sleepCancelable(settleMs))) throw new Error('cancelled');
-        }
-
-        record.searches = performed;
+      if (targetCount === 0 && detailFull) {
+        log.success(`${prefix} 积分明细确认已满（${panel.earned}/${panel.cap} 分），跳过搜索。`);
+        markStage(accountId, 'search', {
+          ...(prevSearch || {}), done: true, verified: true, panel, cap, lack: 0,
+        });
+        clearTailPending(accountId);
+        record.searchVerified = true;
+      } else if (targetCount > 0) {
+        const sres = await runSearches(page, cfg, {
+          targetCount, maxSearches: targetCount, dailyCap: cap,
+        });
+        record.searches = sres.performed || 0;
+        const gained = Math.max(0, Number(sres.gained) || 0);
+        if (sres.panel) panel = sres.panel;
+        const cumulativePerformed = performedBefore + (sres.performed || 0);
+        const cumulativeGained = alreadyGained + gained;
         record.searchDetail = {
-          queries: (lastRes?.queries || []).slice(0, 100),
-          stoppedBy,
-          gained,
-          pointsBefore: lastRes?.pointsBefore ?? null,
-          pointsAfter: lastRes?.pointsAfter ?? null,
-          failed: lastRes?.failed || 0,
-          panel,
-          rounds: maxRounds,
-          cap,
+          queries: (sres.queries || []).slice(0, 100),
+          stoppedBy: sres.stoppedBy, gained,
+          pointsBefore: sres.pointsBefore ?? null,
+          pointsAfter: sres.pointsAfter ?? null,
+          failed: sres.failed || 0, panel, cap,
         };
-
+        if (sres.sessionMismatch) {
+          record.sessionMismatch = true;
+          record.incomplete = true;
+          record.sessionMismatchReason = sres.sessionMismatchReason || '搜索过程中检测到必应会话与本账号不一致';
+          markStage(accountId, 'search', {
+            done: false, verified: false, panel, performed: cumulativePerformed, gained: cumulativeGained, cap,
+          });
+          saveState(accountId, {
+            sessionCheck: {
+              status: 'mismatch', mismatch: true, reason: record.sessionMismatchReason,
+              at: new Date().toISOString(),
+            },
+          });
+          throw new Error(`搜索过程中检测到必应会话与本账号不一致（${record.sessionMismatchReason}）。已停止，不再继续搜索或执行后续任务；请点「重置登录」→「登录」，用本账号重新登录后再试。`);
+        }
+        if (sres.networkInterrupted || sres.stoppedBy === 'network-offline') {
+          networkOffline = true;
+          record.networkOffline = true;
+          record.networkInterrupted = true;
+          record.skippedDueToNetwork = true;
+          markStage(accountId, 'search', {
+            done: false, verified: false, panel, performed: cumulativePerformed, gained: cumulativeGained, cap,
+          });
+          log.error(`${prefix} 搜索因网络中断提前结束（完成 ${record.searches} 次）。`);
+          return finish();
+        }
+        if (sres.stoppedBy === 'cancelled' || isCancelRequested()) {
+          log.warn(`${prefix} 搜索已按请求中断（完成 ${record.searches} 次），后续任务不再执行。`);
+          throw new Error('cancelled');
+        }
+        if (sres.noCredit) {
+          record.searchNotCredited = true;
+          record.incomplete = true;
+          markStage(accountId, 'search', {
+            done: false, verified: false, panel, performed: cumulativePerformed, gained: cumulativeGained, cap,
+          });
+          record.status = 'failed';
+          record.message = '搜索没有被计入积分：必应会话可能登录的是另一个账号，请点「登录本账号」核对会话后再重跑（本次未挂起自动收尾）。';
+          log.warn(`${prefix} ${record.message}`);
+          return finish();
+        }
         const searchFull = !!(panel && panel.cap && panel.earned != null && panel.earned >= panel.cap);
         markStage(accountId, 'search', {
-          // 「完成」只认明细确认拿满；读不到明细就不算完成（不再静默当成做完了）
-          done: !networkOffline && searchFull,
-          verified: searchFull,
-          panel,
-          // 次数与积分都按天累加，否则「今天 +60 分、搜索 0 次」自相矛盾
-          performed: performedBefore + performed,
-          gained: Math.max(0, alreadyGained) + Math.max(0, gained),
-          cap,
+          done: searchFull, verified: searchFull, panel,
+          performed: cumulativePerformed, gained: cumulativeGained, cap,
         });
         record.searchVerified = searchFull;
+        searchDeferred = !searchFull;
       }
+      if (targetCount === 0 && !detailFull) searchDeferred = true;
     } else {
       log.info(`${prefix} [3/6] 搜索功能已关闭，跳过。`);
     }
@@ -429,19 +528,9 @@ async function runOnceInner(opts = {}) {
     if (isCancelRequested()) throw new Error('cancelled');
 
     if (networkOffline) {
-      /*
-       * 已确认断网：跳过全部后续任务阶段。
-       * 否则每个阶段都会各自等一次 60 秒超时，并产生 "chrome-error://chromewebdata"
-       * 这类连锁报错（实测曾因此白耗十几分钟）。
-       */
-      log.warn(`${prefix} ⏭ 因网络不可用，跳过后续任务处理（仪表盘/日常任务/拼图/领取积分）。`);
-      log.warn(`${prefix}   请恢复网络后重新执行；本次不视为代码故障。`);
       record.skippedDueToNetwork = true;
-      record.message = `网络不可用：搜索尝试 ${record.searches} 次后中止，任务阶段已跳过`;
-      record.status = 'failed';
-      return finalize(record, accountId);
+      return finish();
     }
-
     // ---------- 5. 仪表盘任务（每日活动 + 新手引导等） ----------
     const taskCfg = cfg.tasks || {};
     if (taskCfg.enabled !== false && taskCfg.doDailySet !== false) {
@@ -564,6 +653,42 @@ async function runOnceInner(opts = {}) {
       log.info(`${prefix} [5/6] 任务处理已关闭，跳过。`);
     }
 
+    // 搜索差分穿插任务后收尾回读（不原地死等，交给任务耗时自然入账）
+    if (searchDeferred && !networkOffline && !record.networkInterrupted
+      && !record.sessionMismatch && !record.searchNotCredited && !isCancelRequested()) {
+      const d2 = await readPointsDetail(page).catch(() => null);
+      const panel2 = (d2?.ok && Number(d2.searchCap) > 0)
+        ? {
+            earned: Number(d2.searchEarned) || 0, cap: Number(d2.searchCap),
+            verified: Number(d2.searchEarned) >= Number(d2.searchCap), todayTotal: d2.todayTotal ?? null,
+          }
+        : null;
+      if (panel2 && panel2.earned >= panel2.cap) {
+        updateTailStage(panel2, { performed: 0, gained: 0 }, true, panel2.todayTotal);
+        record.searchVerified = true;
+        record.searchIncomplete = false;
+        if (!record.sessionMismatch && !record.searchNotCredited) record.incomplete = false;
+        searchTailNote = '';
+        log.success(`${prefix} 后续任务完成后复核：搜索积分已足额入账（${panel2.earned}/${panel2.cap}）`);
+      } else if (panel2) {
+        const lack = panel2.cap - panel2.earned;
+        setTailPending(accountId, {
+          lack, earned: panel2.earned, cap: panel2.cap, dueAt: Date.now() + 180000,
+          reason: '搜索积分入账延迟，已挂起等待穿插与回头收尾',
+        });
+        markStage(accountId, 'search', {
+          ...(readDay(accountId).stages?.search || {}), done: false, verified: false, tailPending: true, lack,
+        });
+        record.searchIncomplete = true;
+        record.incomplete = true;
+        record.searchVerified = false;
+        searchTailNote = `搜索还差 ${lack} 分未入账，已挂起：约 3 分钟后自动收尾（最多 2 次）`;
+      } else {
+        record.searchIncomplete = true;
+        record.searchVerified = false;
+      }
+    }
+
     // ---------- 收尾：回读页面真实状态，顺手刷新任务清单 ----------
     step = 'finalize';
     const captured = await captureAfterRun(
@@ -582,7 +707,7 @@ async function runOnceInner(opts = {}) {
     }
 
     record.status = 'ok';
-    record.message = buildMessage(record);
+    record.message = buildMessage(record) + (searchTailNote ? `；${searchTailNote}` : '');
     log.info('════════════════════════════════════════');
     log.success(`${prefix} 本次执行完成：${record.message}`);
     if (record.pointsBefore != null && record.pointsAfter != null) {
@@ -608,9 +733,13 @@ async function runOnceInner(opts = {}) {
       }
     }
     log.info('════════════════════════════════════════');
-    return finalize(record, accountId);
+    return finish();
   } catch (err) {
     const cancelled = err.message === 'cancelled' || isCancelRequested();
+    if (!cancelled && isOfflineError(err.message)) {
+      record.networkOffline = true;
+      record.networkInterrupted = true;
+    }
     record.status = cancelled ? 'cancelled' : 'failed';
     record.message = cancelled ? '任务已被手动取消' : `执行失败（步骤：${step}）：${err.message}`;
     if (cancelled) log.warn(`${prefix} ${record.message}`);
@@ -622,7 +751,7 @@ async function runOnceInner(opts = {}) {
         log.info('失败页面截图已保存:', file);
       }
     }
-    return finalize(record, accountId);
+    return finish();
   } finally {
     try {
       // 只关本账号的窗口：无参调用会把用户正在使用的登录窗口一起关掉
@@ -675,26 +804,10 @@ async function captureAfterRun(page, accountId, cfg, prefix, fallbackPanel = nul
 
   /*
    * 收尾时读一次「积分明细」：今天搜索到底拿了多少分，以这个为准。
-   * 之前只看额度卡片（现在很多账号压根没有搜索卡），判定必然失真。
-   *
-   * 如果差着几分，先等 30 秒再读一次 —— 刚搜完就判「还差几次」常常冤枉它，
-   * 入账滞后几十秒是常态。这一等能消掉大部分「明明搜了却显示没满」的误判。
+   * 差分未入账不再原地等 30 秒：由主流程穿插任务复核或挂起收尾队列处理。
    */
-  let detail = await readPointsDetail(page, { reuse: true }).catch(() => null);
+  const detail = await readPointsDetail(page, { reuse: true }).catch(() => null);
   const searchOn = !(cfg && cfg.search && cfg.search.enabled === false);
-  if (searchOn && detail?.ok && detail.searchCap && detail.searchEarned < detail.searchCap) {
-    const lack = detail.searchCap - detail.searchEarned;
-    log.info(`${prefix} 积分明细还差 ${lack} 分，等 30 秒确认是否只是延迟入账…`);
-    if (await sleepCancelable(30000)) {
-      const d2 = await readPointsDetail(page, { reuse: true }).catch(() => null);
-      if (d2?.ok) {
-        if (d2.searchEarned > detail.searchEarned) {
-          log.success(`${prefix} 延迟入账已到：搜索 ${detail.searchEarned} → ${d2.searchEarned} 分（上限 ${d2.searchCap}）`);
-        }
-        detail = d2;
-      }
-    }
-  }
   let searchProgress = detail?.ok ? { earned: detail.searchEarned, cap: detail.searchCap } : null;
 
   /*
@@ -770,14 +883,14 @@ async function captureAfterRun(page, accountId, cfg, prefix, fallbackPanel = nul
   return { snap, completion };
 }
 
-function finalize(record, accountId) {
+function finalize(record, accountId, opts = {}) {
   record.endedAt = new Date().toISOString();
   const st = loadState(accountId);
   saveState(accountId, {
     lastRun: record.endedAt,
     lastRunDate: record.date,
     lastResult: record.status,
-    todayRuns: (st.todayRuns || 0) + (record.trigger === 'manual' ? 0 : 1),
+    todayRuns: (st.todayRuns || 0) + (record.trigger === 'manual' || record.networkInterrupted ? 0 : 1),
     todayDate: record.date,
   });
   addHistory(accountId, record);
@@ -786,7 +899,7 @@ function finalize(record, accountId) {
    * 非成功收尾也要写一次进度：后台自动补跑靠它判断「这个账号今天还没做完」。
    * 失败/中断时把原因写清楚，比留一个「完成」的假状态安全得多。
    */
-  if (record.status !== 'ok') {
+  if (record.status !== 'ok' && !opts.skipBlocker) {
     noteBlocker(accountId, {
       reason: record.status === 'cancelled' ? '上次执行被中断' : (record.message || '执行失败'),
       /*

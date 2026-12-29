@@ -26,7 +26,7 @@
     "tray": "node app/main.js --tray",
     "install-tray": "node app/main.js --install-tray",
     "uninstall-tray": "node app/main.js --uninstall-tray",
-    "test": "node --test tests/day.test.mjs tests/today-gain.test.mjs tests/session-check.test.mjs tests/no-scheduler.test.mjs tests/snapshot-points.test.mjs"
+    "test": "node --test tests/day.test.mjs tests/today-gain.test.mjs tests/session-check.test.mjs tests/no-scheduler.test.mjs tests/snapshot-points.test.mjs tests/search-rules.test.mjs tests/autopilot-rules.test.mjs"
   },
   "engines": {
     "node": ">=18"

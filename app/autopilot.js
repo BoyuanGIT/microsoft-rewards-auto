@@ -19,9 +19,12 @@ import { loadSettings, getAccounts } from './config.js';
 import { loadState, todayKey, saveState } from './store.js';
 import { runOnce, isRunning, currentRunningAccount } from './runner.js';
 import { isLoggingIn } from './locks.js';
-import { dayStatus } from './progress.js';
+import { dayStatus, readDay, setTailPending, noteTailOutcome } from './progress.js';
 import { notify } from './notify.js';
 import { lightVerify } from './verify.js';
+import {
+  createNetworkGate, decideTailAction, shouldSendSummaryNotification, shouldSendDeadlineSummary,
+} from './autopilot-rules.js';
 
 const TICK_MS = 20_000;
 const FLAGS_FILE = path.join(DATA_DIR, 'autopilot.json');
@@ -37,11 +40,37 @@ let lastStatus = { ran: 0, at: null, message: '' };
 function readFlags() {
   try {
     const j = JSON.parse(fs.readFileSync(FLAGS_FILE, 'utf8'));
-    if (j && j.date === todayKey()) return { date: j.date, allDoneSent: !!j.allDoneSent, lastKey: j.lastKey || '', holdUntil: j.holdUntil || 0 };
+    if (j && j.date === todayKey()) {
+      return {
+        date: j.date,
+        allDoneSent: !!j.allDoneSent,
+        lastKey: j.lastKey || '',
+        lastNotifyAt: Number(j.lastNotifyAt) || 0,
+        notifiedBlockedIds: Array.isArray(j.notifiedBlockedIds) ? j.notifiedBlockedIds : [],
+        deadlineSent: j.deadlineSent || '',
+        holdUntil: j.holdUntil || 0,
+      };
+    }
     // 跨天：只保留 holdUntil（用户可能晚上点了停止）
-    return { date: todayKey(), allDoneSent: false, lastKey: '', holdUntil: (j && j.holdUntil) || 0 };
+    return {
+      date: todayKey(),
+      allDoneSent: false,
+      lastKey: '',
+      lastNotifyAt: 0,
+      notifiedBlockedIds: [],
+      deadlineSent: '',
+      holdUntil: (j && j.holdUntil) || 0,
+    };
   } catch {
-    return { date: todayKey(), allDoneSent: false, lastKey: '', holdUntil: 0 };
+    return {
+      date: todayKey(),
+      allDoneSent: false,
+      lastKey: '',
+      lastNotifyAt: 0,
+      notifiedBlockedIds: [],
+      deadlineSent: '',
+      holdUntil: 0,
+    };
   }
 }
 
@@ -71,7 +100,7 @@ let netCache = { at: 0, ok: true };
  * 这里用两个轻量请求探一下，任何一次通就算有网（单个域名被墙/抽风不会误判）。
  */
 export async function networkOnline(force = false) {
-  if (!force && Date.now() - netCache.at < 45_000) return netCache.ok;
+  if (!force && Date.now() - netCache.at < 20_000) return netCache.ok;
   const probe = async (url) => {
     const r = await fetch(url, {
       method: 'GET',
@@ -89,6 +118,30 @@ export async function networkOnline(force = false) {
   }
   netCache = { at: Date.now(), ok };
   return ok;
+}
+
+/* ---------------- 网络稳定闸门 ---------------- */
+
+const netGate = createNetworkGate();
+let gateTimer = null;
+let gateBusy = false;
+let justRecovered = false;
+
+async function probeGate() {
+  if (gateBusy) return;
+  gateBusy = true;
+  try {
+    const wasOnline = netGate.state().online;
+    const ok = await networkOnline(true).catch(() => false);
+    netGate.onProbe(ok, Date.now());
+    if (!wasOnline && netGate.state().online) justRecovered = true;
+  } finally {
+    gateBusy = false;
+  }
+}
+
+export function networkGateState() {
+  return netGate.state();
 }
 
 /* ---------------- 账号状态判定 ---------------- */
@@ -126,6 +179,8 @@ export function accountState(account, ap = apConfig(), opts = {}) {
     /** true = 状态说不清且值得用轻量核验确认（只读明细，不做任何点击） */
     verify: false,
     reason: '',
+    tailPending: false,
+    tailLack: null,
   };
 
   if (day.done) return { ...base, reason: '今日完成' };
@@ -153,6 +208,27 @@ export function accountState(account, ap = apConfig(), opts = {}) {
    * 仍然不碰今天已完成、未登录或正在登录窗口里的账号。
    */
   if (!manual) {
+    const tail = day.tail;
+    if (tail?.pending) {
+      return {
+        ...base,
+        need: false,
+        tailPending: true,
+        tailLack: tail.lack,
+        reason: (tail.attempts || 0) > 0
+          ? `搜索还差 ${tail.lack} 分，第 ${tail.attempts + 1} 次收尾排队中`
+          : `搜索还差 ${tail.lack} 分，穿插其他任务后自动收尾`,
+      };
+    }
+    if (tail?.exhausted && !day.done) {
+      return {
+        ...base,
+        need: false,
+        blocked: true,
+        tailLack: tail.lack,
+        reason: `搜索收尾 2 次仍未拿满（差 ${tail.lack} 分），请手动重试或检查账号`,
+      };
+    }
     if (day.holdUntil && day.holdUntil > Date.now()) {
       const mins = Math.ceil((day.holdUntil - Date.now()) / 60000);
       return { ...base, blocked: true, reason: `已手动停止（约 ${mins} 分钟后恢复）` };
@@ -192,12 +268,31 @@ export function autopilotStatus(opts = {}) {
   const complete = states.filter((s) => s.complete).length;
   const need = states.filter((s) => s.need);
   const verifyCount = states.filter((s) => s.verify).length;
+  const ns = netGate.state();
+  const tailQueue = [];
+  for (const a of getAccounts().filter((x) => x.enabled !== false)) {
+    const t = readDay(a.id).tail;
+    if (t?.pending) {
+      tailQueue.push({
+        accountId: a.id,
+        label: a.label,
+        lack: t.lack,
+        earned: t.earned ?? null,
+        cap: t.cap ?? null,
+        attempts: t.attempts || 0,
+        maxAttempts: 2,
+        dueAt: t.dueAt ? new Date(t.dueAt).toISOString() : null,
+        reason: t.reason || '',
+      });
+    }
+  }
   return {
     enabled: ap.enabled !== false,
     quiet: ap.quiet !== false,
     checkMinutes: Number(ap.checkMinutes || 15),
     retryMinutes: Number(ap.retryMinutes || 40),
     maxAttemptsPerDay: Number(ap.maxAttemptsPerDay || 3),
+    deadlineHour: Number(ap.deadlineHour ?? 20),
     notify: ap.notify !== false,
     running: sweeping || isRunning(),
     sweeping,
@@ -211,6 +306,13 @@ export function autopilotStatus(opts = {}) {
     verifyCount,
     needCount: need.length,
     allComplete: accounts.length > 0 && complete === accounts.length,
+    network: {
+      online: ns.online,
+      recovering: ns.recovering,
+      offlineSince: ns.offlineSince ? new Date(ns.offlineSince).toISOString() : null,
+      message: ns.online ? '' : (ns.recovering ? '网络恢复中，正在确认连接稳定（暂不补跑）' : '网络已断开，自动补跑与收尾已挂起'),
+    },
+    tailQueue,
     accounts: states.map((s) => ({
       id: s.id,
       label: s.label,
@@ -222,6 +324,8 @@ export function autopilotStatus(opts = {}) {
       reason: s.id === runningId ? '正在执行…' : s.reason,
       issues: s.issues,
       attempts: s.attempts,
+      tailPending: !!s.tailPending,
+      tailLack: s.tailLack ?? null,
     })),
   };
 }
@@ -262,20 +366,48 @@ function summarize(accounts) {
  * @param {Array} accounts 启用的账号列表
  * @param {{ran:number, force?:boolean}} opts
  */
+function tailItemInfo(account) {
+  const s = dayStatus(account.id);
+  const t = s.tail;
+  return {
+    id: account.id,
+    label: account.label,
+    day: s,
+    signedOut: isSignedOut(account),
+    tailLack: (!s.done && t && (t.pending || (t.lack || 0) > 0)) ? t.lack : null,
+    exhausted: !!(t?.exhausted && !s.done),
+    issues: s.issues || [],
+  };
+}
+
+function tailItemReason(it) {
+  if (it.signedOut) return '未登录';
+  if (it.exhausted) return `收尾多次未拿满${it.tailLack != null ? `（搜索差 ${it.tailLack} 分）` : ''}`;
+  if (it.tailLack != null) return `搜索差 ${it.tailLack} 分`;
+  return shortReason(it.day || { issues: it.issues });
+}
+
 function notifySummary(accounts, { ran = 0 } = {}) {
   const ap = apConfig();
   if (ap.notify === false) return;
   if (!accounts.length) return;
+  void ran;
 
   const { done, left, gain } = summarize(accounts);
   const flags = readFlags();
-  const signedOut = left.filter((a) => isSignedOut(a));
+  const leftItems = left.map(tailItemInfo);
 
-  // 全部完成：每天只提醒一次
-  if (!left.length) {
-    if (ap.notifyOnComplete === false) return;
-    if (flags.allDoneSent) return;
-    writeFlags({ allDoneSent: true, lastKey: 'all-done' });
+  const decision = shouldSendSummaryNotification({
+    flags,
+    today: todayKey(),
+    allDone: left.length === 0,
+    allowAllDoneNotify: ap.notifyOnComplete !== false,
+    leftItems,
+  });
+  if (!decision.send) return;
+  writeFlags(decision.patch);
+
+  if (decision.kind === 'all-done') {
     notify({
       title: 'Rewards 今日已全部完成',
       message: `${done.length} 个账号都跑完了${gain > 0 ? `，共 +${gain} 分` : ''}。`,
@@ -284,20 +416,44 @@ function notifySummary(accounts, { ran = 0 } = {}) {
     return;
   }
 
-  // 还有没做完的：只在「这一轮确实跑了东西」或「未登录的账号有变化」时提醒，避免刷屏
-  const key = `${todayKey()}|${left.map((a) => `${a.id}:${isSignedOut(a) ? 'login' : 'todo'}`).join(',')}`;
-  const loginBecameKnown = signedOut.length > 0 && flags.lastKey !== key;
-  if (!ran && !loginBecameKnown) return;
-  if (flags.lastKey === key) return;
-
-  const lines = left.slice(0, 4).map((a) => `${a.label}：${isSignedOut(a) ? '未登录' : shortReason(dayStatus(a.id))}`);
-  if (left.length > 4) lines.push(`另有 ${left.length - 4} 个账号同样未完成`);
-  writeFlags({ lastKey: key });
+  const signedOutCount = leftItems.filter((i) => i.signedOut).length;
+  const lines = leftItems.map((it) => `${it.label}：${tailItemReason(it)}`);
   notify({
     title: `Rewards ${done.length}/${accounts.length} 个账号已完成`,
-    message: `${lines.join('；')}。${signedOut.length ? '未登录的账号需要你手动登录一次。' : ''}`,
-    level: signedOut.length ? 'error' : 'warn',
+    message: `${lines.join('；')}。${signedOutCount ? '未登录的账号需要你手动登录一次。' : ''}`,
+    level: signedOutCount ? 'error' : 'warn',
   });
+}
+
+function checkDeadlineNotify() {
+  try {
+    const ap = apConfig();
+    const today = todayKey();
+    const deadlineHour = Number(ap.deadlineHour ?? 20);
+    const accounts = getAccounts().filter((a) => a.enabled !== false);
+    const left = accounts.filter((a) => !dayStatus(a.id).done);
+    const decision = shouldSendDeadlineSummary({
+      flags: readFlags(),
+      today,
+      deadlineHour,
+      currentHour: new Date().getHours(),
+      leftCount: left.length,
+    });
+    if (decision.send && ap.notify !== false) {
+      const lines = left.map((a) => {
+        const it = tailItemInfo(a);
+        return `${a.label}：${tailItemReason(it)}`;
+      });
+      notify({
+        title: `每日兜底提醒：${left.length} 个账号未完成`,
+        message: `${lines.join('；')}。`,
+        level: 'warn',
+      });
+      writeFlags(decision.patch);
+    }
+  } catch (e) {
+    log.warn('每日兜底提醒检查失败：' + (e?.message || e));
+  }
 }
 
 /* ---------------- 执行 ---------------- */
@@ -320,6 +476,10 @@ export async function sweep({ manual = false, only = null } = {}) {
     log.debug(`后台自动：已暂停（还剩 ${Math.ceil((flags.holdUntil - Date.now()) / 60000)} 分钟）`);
     return { ok: false, reason: 'held' };
   }
+  if (!manual && (netGate.shouldPauseWork() || !(await networkOnline()))) {
+    netGate.onProbe(false, Date.now());
+    return { skipped: true, reason: 'network-offline' };
+  }
   const accounts = getAccounts().filter((a) => a.enabled !== false);
   const targets = accounts
     .map((a) => ({ a, s: accountState(a, ap, { manual }) }))
@@ -335,6 +495,7 @@ export async function sweep({ manual = false, only = null } = {}) {
   if (!(await networkOnline(true))) {
     log.warn('后台自动：当前没有网络，等下一次检查再试。');
     netCache = { at: Date.now(), ok: false };
+    netGate.onProbe(false, Date.now());
     lastStatus = { ran: 0, at: new Date().toISOString(), message: '当前没有网络' };
     return { ok: false, reason: 'offline' };
   }
@@ -394,9 +555,62 @@ export async function sweep({ manual = false, only = null } = {}) {
   return { ok: true, ran, verified: verifiedOnly };
 }
 
+/* ---------------- 搜索收尾队列 ---------------- */
+
+let tailBusy = false;
+
+async function processTailQueue() {
+  if (tailBusy || sweeping || isRunning()) return;
+  if (readFlags().holdUntil > Date.now()) return;
+  if (netGate.shouldPauseWork()) return;
+  if (!(await networkOnline())) {
+    netGate.onProbe(false, Date.now());
+    return;
+  }
+
+  const accounts = getAccounts().filter((a) => a.enabled !== false);
+  const target = accounts.find((a) => decideTailAction(readDay(a.id).tail).action === 'run');
+  if (!target || tailBusy || sweeping || isRunning()) return;
+
+  const id = target.id;
+  const tail = readDay(id).tail || { lack: 0 };
+  tailBusy = true;
+  log.info(`搜索收尾：[${target.label}] 补搜索差额 ${tail.lack} 分（第 ${(tail.attempts || 0) + 1} 次收尾）`);
+  try {
+    const rec = await runOnce({ trigger: 'auto', accountId: id, tailOnly: true });
+    if (rec?.networkOffline || rec?.networkInterrupted || rec?.tailPanelRead === false) {
+      noteTailOutcome(id, { networkInterrupted: true });
+    } else if (dayStatus(id).done || rec?.searchVerified) {
+      noteTailOutcome(id, { resolved: true });
+    } else if (rec?.status === 'cancelled') {
+      setTailPending(id, {
+        lack: tail.lack,
+        earned: tail.earned ?? null,
+        cap: tail.cap ?? null,
+        dueAt: Date.now() + 300000,
+        reason: tail.reason || '',
+      });
+    } else if (rec) {
+      noteTailOutcome(id, {});
+    }
+  } catch (e) {
+    log.error(`[${target.label}] 搜索收尾异常：` + (e?.message || e));
+  } finally {
+    tailBusy = false;
+  }
+}
+
 /** 后台巡检（20 秒一次，内部按 checkMinutes 限流） */
 export async function tick(force = false) {
   const ap = apConfig();
+  if (ap.enabled !== false && !(readFlags().holdUntil > Date.now())) {
+    void processTailQueue().catch((e) => log.error('收尾队列处理出错：' + (e?.message || e)));
+    checkDeadlineNotify();
+  }
+  if (justRecovered) {
+    justRecovered = false;
+    if (!isRunning()) lastCheckAt = 0;
+  }
   if (ap.enabled === false) return;
   if (sweeping || isRunning()) return;
   const gap = force ? 5000 : Math.max(1, Number(ap.checkMinutes || 15)) * 60_000;
@@ -415,6 +629,11 @@ export function startAutopilot() {
   }
   log.info(`后台自动完成已启动：每 ${ap.checkMinutes || 15} 分钟检查一次，`
     + `软件运行期间有网、且账号今天没做完就会自动补（每账号每天最多 ${ap.maxAttemptsPerDay || 3} 次）。`);
+  if (!gateTimer) {
+    gateTimer = setInterval(() => void probeGate(), 18000);
+    gateTimer.unref?.();
+  }
+  void probeGate().catch(() => {});
   // 启动后先看一眼：昨晚没做完的、今天还没跑的，都会在这里被接上
   setTimeout(() => { tick(true).catch(() => {}); }, 12_000);
   timer = setInterval(() => { tick().catch(() => {}); }, TICK_MS);
@@ -424,6 +643,8 @@ export function startAutopilot() {
 export function stopAutopilot() {
   if (timer) clearInterval(timer);
   timer = null;
+  if (gateTimer) clearInterval(gateTimer);
+  gateTimer = null;
   started = false;
 }
 

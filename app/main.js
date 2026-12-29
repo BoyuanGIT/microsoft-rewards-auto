@@ -157,7 +157,7 @@ async function modeListAccounts() {
       + `  登录:${st.account?.signedIn ? '是' : '否'}`
       + `  积分:${st.account?.points ?? '—'}`
       + `  自动补跑:${settings.application.autopilot?.enabled === false ? '关闭' : '开启'}`
-      + `  搜索上限:${cfg.search.maxSearches}${cfg.search.mobileMode ? ' 移动端' : ''}`);
+      + `  搜索：按明细差额搜索（无安全上限）${cfg.search.mobileMode ? ' 移动端' : ''}`);
   }
   process.exit(0);
 }

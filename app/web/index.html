@@ -32,6 +32,11 @@
           <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
           <span>账号总览</span>
         </button>
+        <button type="button" class="nav-btn nav-ap-btn" id="btnNavAutopilot" title="查看自动托管状态">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></svg>
+          <span>自动托管</span>
+          <span id="navApBadge" class="nav-ap-badge" aria-hidden="true"></span>
+        </button>
         <button type="button" class="nav-btn" data-view="accounts">
           <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.6-3 2.8-4.5 5.5-4.5s4.9 1.5 5.5 4.5"/><path d="M16 4.5a3 3 0 0 1 0 7"/><path d="M18 14.8c1.6.6 2.6 1.9 2.8 4.2"/></svg>
           <span>账号管理</span>
@@ -105,6 +110,29 @@
           <div id="dashAlerts" class="inline-alerts" aria-live="polite"></div>
           <div id="runLiveMount" class="run-live-mount" aria-live="polite"></div>
 
+          <section class="card" id="autoCard" aria-label="自动化托管状态">
+            <div class="card-head">
+              <div class="head-left">
+                <h2>自动化托管状态</h2>
+                <span class="scope-tag global">全局 · 全部账号</span>
+              </div>
+              <label class="switch" for="autoEnabled">
+                <input type="checkbox" id="autoEnabled" />
+                <span class="track" aria-hidden="true"></span>
+                <span class="switch-label" id="autoEnabledText">开启</span>
+              </label>
+            </div>
+            <div class="auto-overview" id="autoOverview"></div>
+            <div id="autoTailSummary"></div>
+            <div class="auto-list" id="autoList"></div>
+            <details class="more-info">
+              <summary>自动补跑是怎么工作的？</summary>
+              <p>后台按检查间隔核对各账号今日任务和搜索进度，优先补未完成的账号；遇到连续无进展或次数达上限会暂停该账号今日重试，需手动「重试此号」。此开关与「设置 → 自动补跑」保持同步。</p>
+            </details>
+          </section>
+
+          <div class="section-divider" id="curAccSectionHead"><h2>当前账号：<span id="dashCurAccName"></span></h2></div>
+
           <div class="stats-grid">
             <div class="card stat-card">
               <div class="stat-label">可用积分 <span class="lvl-badge" id="levelBadge" hidden></span></div>
@@ -128,26 +156,6 @@
               <div class="stat-foot" id="stAccount">—</div>
             </div>
           </div>
-
-          <section class="card" id="autoCard" aria-label="自动化托管状态">
-            <div class="card-head">
-              <div class="head-left">
-                <h2>自动化托管状态</h2>
-                <span class="scope-tag global">全局</span>
-              </div>
-              <label class="switch" for="autoEnabled">
-                <input type="checkbox" id="autoEnabled" />
-                <span class="track" aria-hidden="true"></span>
-                <span class="switch-label" id="autoEnabledText">开启</span>
-              </label>
-            </div>
-            <div class="auto-overview" id="autoOverview"></div>
-            <div class="auto-list" id="autoList"></div>
-            <details class="more-info">
-              <summary>自动补跑是怎么工作的？</summary>
-              <p>后台按检查间隔核对各账号今日任务和搜索进度，优先补未完成的账号；遇到连续无进展或次数达上限会暂停该账号今日重试，需手动「重试此号」。此开关与「设置 → 自动补跑」保持同步。</p>
-            </details>
-          </section>
 
           <div class="dash-cols">
             <section class="card" id="snapCard" aria-label="账户与任务">
@@ -278,6 +286,7 @@
                     <input type="number" id="auto_max" min="1" max="50" step="1" required />
                     <span class="unit-tip">超过后今天不再自动重试</span>
                   </div>
+                  <div class="field"><label for="auto_deadlineHour">每日兜底提醒时间（点）</label><input type="number" id="auto_deadlineHour" min="0" max="23" step="1" value="20"><span class="unit-tip">1–23 点：到点仍未全部完成就弹汇总提醒；0 表示关闭</span></div>
                 </div>
                 <p class="field-tip">总览页的「自动化托管状态」开关与这里的「启用自动补跑」是同一个设置。</p>
               </div>
@@ -297,14 +306,7 @@
                   <label class="switch-item" for="search_readNews"><input type="checkbox" id="search_readNews" /><span class="sw-box"><span class="track" aria-hidden="true"></span><span class="switch-label">搜索前浏览资讯标题</span></span></label>
                 </div>
                 <div class="form-grid">
-                  <div class="field">
-                    <label for="search_max">单次最大搜索次数</label>
-                    <input type="number" id="search_max" min="1" max="200" step="1" required />
-                  </div>
-                  <div class="field">
-                    <label for="search_refillRounds">补搜最大轮数</label>
-                    <input type="number" id="search_refillRounds" min="1" max="10" step="1" required />
-                  </div>
+                  <p class="field-tip" style="grid-column:1/-1;margin:2px 0 4px">按积分明细差额搜索，不设 2 倍次数上限；连续 3 次未涨先读明细：已满即停，未满则挂起（先跑其他任务/其他账号，之后自动收尾，每天最多回头 2 次）。断网中断不计尝试与收尾次数。</p>
                   <div class="field">
                     <label for="search_minDelay">最短间隔（秒）</label>
                     <input type="number" id="search_minDelay" min="1" max="300" step="0.5" required />
@@ -312,11 +314,6 @@
                   <div class="field">
                     <label for="search_maxDelay">最长间隔（秒）</label>
                     <input type="number" id="search_maxDelay" min="1" max="600" step="0.5" required />
-                  </div>
-                  <div class="field">
-                    <label for="search_refillSettle">补搜后等待入账（秒）</label>
-                    <input type="number" id="search_refillSettle" min="0" max="180" step="1" required />
-                    <span class="unit-tip">允许填 0（不等待）</span>
                   </div>
                   <div class="field">
                     <label for="search_querySource">搜索词来源</label>
