@@ -3360,6 +3360,9 @@
     $$('.nav-btn[data-view]').forEach((btn) => {
       btn.addEventListener('click', () => switchView(btn.dataset.view));
     });
+    $$('[data-view-link]').forEach((btn) => {
+      btn.addEventListener('click', () => switchView(btn.dataset.viewLink));
+    });
     $('btnNavToggle')?.addEventListener('click', () => openMobileNav(!document.body.classList.contains('nav-open')));
     $('navBackdrop')?.addEventListener('click', () => openMobileNav(false));
     document.addEventListener('keydown', (e) => {
