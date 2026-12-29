@@ -140,6 +140,19 @@
           <div id="dashAlerts" class="inline-alerts" aria-live="polite"></div>
           <div id="runLiveMount" class="run-live-mount" aria-live="polite"></div>
 
+          <section class="card" id="snapCard" aria-label="账户与任务">
+            <div class="card-head">
+              <div class="head-left">
+                <h2>账户与任务</h2>
+                <span class="cache-tag" id="snapCacheTag" hidden>缓存数据</span>
+              </div>
+              <span class="muted-sm" id="snapHint">—</span>
+            </div>
+            <div id="skipUndoRegion" class="skip-undo-region" aria-live="polite"></div>
+            <div id="snapSummary" class="snap-summary"></div>
+            <div id="taskList" class="task-groups"></div>
+          </section>
+
           <div class="stats-grid">
             <div class="card stat-card">
               <div class="stat-label">可用积分 <span class="lvl-badge" id="levelBadge" hidden></span></div>
@@ -164,38 +177,23 @@
             </div>
           </div>
 
-          <div class="dash-cols">
-            <section class="card" id="snapCard" aria-label="账户与任务">
+          <div class="dash-bottom-grid">
+            <section class="card" id="lastRunCard" aria-label="上次执行结果">
               <div class="card-head">
-                <div class="head-left">
-                  <h2>账户与任务</h2>
-                  <span class="cache-tag" id="snapCacheTag" hidden>缓存数据</span>
-                </div>
-                <span class="muted-sm" id="snapHint">—</span>
+                <h2 id="lastRunTitle">上次执行</h2>
+                <span class="badge idle" id="runBadge">无记录</span>
               </div>
-              <div id="skipUndoRegion" class="skip-undo-region" aria-live="polite"></div>
-              <div id="snapSummary" class="snap-summary"></div>
-              <div id="taskList" class="task-groups"></div>
+              <div id="runDetail" class="muted-sm"></div>
+              <div id="runMetrics" class="metric-list"></div>
             </section>
 
-            <div class="dash-side-stack">
-              <section class="card" id="lastRunCard" aria-label="上次执行结果">
-                <div class="card-head">
-                  <h2 id="lastRunTitle">上次执行</h2>
-                  <span class="badge idle" id="runBadge">无记录</span>
-                </div>
-                <div id="runDetail" class="muted-sm"></div>
-                <div id="runMetrics" class="metric-list"></div>
-              </section>
-
-              <section class="card" aria-label="最近执行">
-                <div class="card-head">
-                  <h2>最近执行</h2>
-                  <button type="button" class="link-btn" id="btnMoreHistory">查看全部 →</button>
-                </div>
-                <div id="recentList" class="recent-list"></div>
-              </section>
-            </div>
+            <section class="card" aria-label="最近执行">
+              <div class="card-head">
+                <h2>最近执行</h2>
+                <button type="button" class="link-btn" id="btnMoreHistory">查看全部 →</button>
+              </div>
+              <div id="recentList" class="recent-list"></div>
+            </section>
           </div>
         </section>
 
