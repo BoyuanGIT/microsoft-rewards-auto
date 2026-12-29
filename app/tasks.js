@@ -7,13 +7,39 @@
  */
 import { log } from './logger.js';
 import { safeGoto } from './net.js';
+import { isCancelRequested } from './cancel.js';
+import { titleKey } from './progress.js';
+import { matchesSkip } from './taskmatch.js';
+import { listSkips } from './skip.js';
 import {
   inspect, analyzeQuota, fetchEarnTasks, collectTasks, fetchQuests, inspectQuest,
-  fetchDailyTasks, DASHBOARD, EARN,
+  fetchDailyTasks, readDailyset, judgeDailysetProgress, DASHBOARD, EARN,
 } from './rewards.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rand = (min, max) => Math.floor(min + Math.random() * (max - min + 1));
+
+/**
+ * 等当前页面（应当已经是仪表盘）渲染出可用积分与连续打卡区。
+ *
+ * 为什么需要它：以前每个读取函数都先 `safeGoto(DASHBOARD)` 再固定睡 4 秒。
+ * 一个账号一次执行里有 4~5 个函数都要读仪表盘，于是同一个地址整页加载了
+ * 四五遍，每遍 4~5 秒纯等待。现在改成「第一个函数负责导航，其余传
+ * { reuse: true } 只等锚点」，省掉的是导航 + 固定等待两份开销。
+ *
+ * 用锚点而不是固定 sleep：渲染快时立刻返回，渲染慢时会等，比盲睡更准。
+ */
+async function waitDashboardReady(page, timeout = 15000) {
+  await page.waitForFunction(() => {
+    const hasPoints = !!document.querySelector('a[href*="/redeem"] p.text-pageHeader')
+      || [...document.querySelectorAll('p')].some(
+        (p) => /^[\d,]+$/.test((p.innerText || '').replace(/\s+/g, ' ').trim())
+          && String(p.className).includes('pageHeader'),
+      );
+    return hasPoints || !!document.querySelector('#streaks') || !!document.querySelector('#dailyset');
+  }, { timeout }).catch(() => {});
+  await page.waitForTimeout(1200);
+}
 
 /**
  * 执行「日常任务」区块（/earn 页 #moreactivities）
@@ -24,8 +50,18 @@ const rand = (min, max) => Math.floor(min + Math.random() * (max - min + 1));
  * 与拼图任务的区别：这是「一天内可做完」的清单，通常能一次跑完，
  * 积分 +5 ~ +100 即时到账。
  */
-export async function doDailyTasks(page, cfg) {
-  const result = { counter: null, total: 0, clicked: 0, skipped: [], items: [], remaining: null };
+export async function doDailyTasks(page, cfg, opts = {}) {
+  const result = { counter: null, total: 0, clicked: 0, skipped: [], userSkipped: [], items: [], remaining: null };
+  /*
+   * 断点续跑：今天已经回读确认完成过的任务不再点。
+   * 页面偶尔会滞后显示「未完成」，重复点击既浪费时间也可能被判定为异常行为。
+   */
+  const skip = opts.skipTitles || new Set();
+  /*
+   * 用户点名「永不执行」的卡：直接跳过，不点击、也不进「待人工」。
+   * 这类卡每个账号都会收到，所以清单是全局的（见 app/skip.js）。
+   */
+  const userSkips = listSkips();
 
   let data;
   try {
@@ -41,11 +77,27 @@ export async function doDailyTasks(page, cfg) {
   }
 
   result.counter = data.counter;
-  const pending = (data.tasks || []).filter((t) => !t.done);
+  const allPending = (data.tasks || []).filter((t) => !t.done);
+  const alreadyDone = allPending.filter((t) => skip.has(titleKey(t.title)));
+  const userSkip = allPending.filter((t) => matchesSkip(t.title, userSkips));
+  const pending = allPending
+    .filter((t) => !skip.has(titleKey(t.title)))
+    .filter((t) => !matchesSkip(t.title, userSkips));
+  result.userSkipped = userSkip.map((t) => ({ title: t.title, points: t.points, href: t.href }));
   result.total = pending.length;
 
+  if (userSkip.length) {
+    log.info(`日常任务：${userSkip.length} 项按「永不执行」清单跳过（${userSkip.map((t) => t.title).join('、')}）。`);
+  }
+
+  if (alreadyDone.length) {
+    log.info(`日常任务：${alreadyDone.length} 项今天已确认完成过，本次跳过（断点续跑）。`);
+  }
+
   if (!pending.length) {
-    log.info(`日常任务：全部已完成（${data.counter || '—'}）。`);
+    log.info(userSkip.length
+      ? `日常任务：剩下 ${userSkip.length} 项都在「永不执行」清单里，本次不处理（${data.counter || '—'}）。`
+      : `日常任务：全部已完成（${data.counter || '—'}）。`);
     return result;
   }
 
@@ -55,9 +107,31 @@ export async function doDailyTasks(page, cfg) {
   }
 
   for (const task of pending) {
+    if (isCancelRequested()) {
+      log.warn(`日常任务已中断（已处理 ${result.clicked}/${pending.length} 项）。`);
+      break;
+    }
     if (task.kind === 'referral') {
       result.skipped.push({ title: task.title, points: task.points, href: task.href, reason: '需你本人邀请好友' });
       log.info(`跳过「${task.title}」：邀请好友类，需你本人操作。`);
+      continue;
+    }
+
+    /*
+     * 协议型任务：href 不是网址，而是让 Edge 打开自己的界面，例如
+     *   microsoft-edge://?ux=searchbar&pc=esb004  ←「使用搜索栏赚取 100 积分」
+     *
+     * 批量执行时是**后台无头窗口**，没有浏览器外壳，搜索栏浮层不存在，
+     * 所以这里只能跳过；界面上这张卡有「一键完成」按钮，
+     * 由 app/searchbar.js 开可见窗口 + 系统键盘代做（实测能搜出去）。
+     */
+    if (task.href && !/^https?:\/\//i.test(task.href)) {
+      const short = String(task.href).slice(0, 40);
+      result.skipped.push({
+        title: task.title, points: task.points, href: task.href,
+        reason: '点这张卡右侧的「一键完成」，软件会开窗口代做',
+      });
+      log.info(`跳过「${task.title}」：这是 Edge 界面里的任务（${short}…），批量执行时没有可见窗口，改由界面上的「一键完成」代做。`);
       continue;
     }
 
@@ -148,6 +222,12 @@ export async function doDailyTasks(page, cfg) {
     const stillPending = (after.tasks || []).filter((t) => !t.done && t.kind !== 'referral');
     result.remaining = stillPending.length;
 
+    // 只有「点过且复核时确实不在待办里」才记成已完成——断点续跑依赖这个判断
+    const stillKeys = new Set(stillPending.map((t) => titleKey(t.title)));
+    for (const it of result.items) {
+      if (it.ok && !stillKeys.has(titleKey(it.title))) opts.onDone?.(it.title);
+    }
+
     /*
      * 复核时仍未完成的任务分两种，不能一律丢进「待人工」：
      *   A. 本次**点过**它，但没生效  -> 可能是入账延迟或该任务确实需要别的方式
@@ -191,7 +271,7 @@ export async function doDailyTasks(page, cfg) {
  *   4. 部分拼图明确要求「必须在桌面奖励应用中完成」，网页端无法代劳
  */
 export async function doQuests(page, cfg) {
-  const result = { total: 0, attempted: 0, clicked: 0, needsApp: [], waiting: [], items: [] };
+  const result = { total: 0, attempted: 0, clicked: 0, needsApp: [], waiting: [], items: [], userSkipped: [] };
 
   let quests = [];
   try {
@@ -207,7 +287,20 @@ export async function doQuests(page, cfg) {
     return result;
   }
 
+  /* 「永不执行」清单：整条拼图都可以整条跳过（例如需桌面奖励应用的那种） */
+  const userSkips = listSkips();
+  const skippedQuests = quests.filter((q) => !q.done && matchesSkip(q.title, userSkips));
+  if (skippedQuests.length) {
+    quests = quests.filter((q) => q.done || !matchesSkip(q.title, userSkips));
+    result.userSkipped = skippedQuests.map((q) => ({ title: q.title, points: q.points, href: q.href }));
+    log.info(`拼图任务：${skippedQuests.length} 项按「永不执行」清单跳过（${skippedQuests.map((q) => q.title).join('、')}）。`);
+  }
+
   for (const q of quests) {
+    if (isCancelRequested()) {
+      log.warn('拼图任务已中断。');
+      break;
+    }
     if (q.done) {
       log.info(`拼图「${q.title}」已全部完成 ${q.progress}。`);
       result.items.push({ title: q.title, progress: q.progress, ok: true, note: '已完成' });
@@ -383,20 +476,24 @@ export async function visitTask(page, task) {
  * - kind=quiz          测验类
  * - kind=reward-goal   设定奖励目标（需要挑选礼品卡，无法自动完成 -> 跳过并提示）
  */
-export async function doAllDashboardTasks(page, cfg) {
+export async function doAllDashboardTasks(page, cfg, opts = {}) {
   const result = {
-    attempted: 0, completed: 0, skipped: [], waiting: [], items: [], totalPending: 0, pending: [],
+    attempted: 0,
+    completed: 0,      // 已执行（含未回读校验的区块）
+    verified: 0,       // 回读后确认真的完成
+    failed: 0,         // 点了但确认未生效（需要补做）
+    skipped: [],
+    userSkipped: [],
+    waiting: [],
+    items: [],
+    totalPending: 0,
+    pending: [],
   };
+  /** 断点续跑：今天已确认完成的任务不再重复点击 */
+  const skip = opts.skipTitles || new Set();
 
-  /**
-   * 按「真人行为」执行任务：在仪表盘上点击卡片本身（target=_blank 会开新标签页）。
-   * 直接 page.goto 到目标 URL 时，服务端的归属判定可能不认，导致任务不记积分。
-   */
-  const clickOnDashboard = async (task) => {
-    await safeGoto(page, DASHBOARD, { timeout: 60000 });
-    await sleep(rand(2000, 3500));
-
-    // 定位到对应卡片（优先用 URL 中的 offerId 特征，其次用标题文本）
+  /** 在仪表盘上定位任务卡片（优先标题文本，其次 URL 前缀） */
+  const locateTask = async (task) => {
     const handle = await page.evaluateHandle((t) => {
       const txt = (el) => (el ? (el.innerText || '').replace(/\s+/g, ' ').trim() : '');
       const links = [...document.querySelectorAll('a[href]')];
@@ -413,14 +510,40 @@ export async function doAllDashboardTasks(page, cfg) {
       }
       return hit || null;
     }, { title: task.title, href: task.href });
+    return handle.asElement();
+  };
 
-    const el = handle.asElement();
-    if (!el) return { ok: false, note: '未在仪表盘上找到该任务卡片' };
+  /** 点一次卡片，并等待可能弹出的新标签页；返回是否真的点下去了 */
+  const clickOnce = async (el) => {
+    /*
+     * 这里以前直接 `el.click()`，用的是 context 默认超时（45 秒）。
+     *
+     * 而每日活动的卡片在轮播里，经常处于「存在但不可见 / inert」的状态：
+     * 一旦不可见，Playwright 会一路重试到 45 秒才报错，六张卡就是四分半钟，
+     * 日志里那句 "element is not visible" 就是这么来的。
+     *
+     * 现在改成：先滚动到可见 + 5 秒短超时试一次真点击；失败立刻退回 DOM click
+     * （直接调节点的 click()，绕过可见性/inert 检查——锚点照样会开新标签页）。
+     * 单张卡最多多花 5 秒，而不是 45 秒。
+     */
+    const popupPromise = page.context().waitForEvent('page', { timeout: 8000 }).catch(() => null);
+    let clicked = false;
+    try {
+      await el.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+      await el.click({ timeout: 5000 });
+      clicked = true;
+    } catch (err) {
+      log.debug(`  正常点击未成功（${String(err.message).split('\n')[0]}），改用 DOM click`);
+      clicked = await el.evaluate((node) => {
+        try { node.click(); return true; } catch { return false; }
+      }).catch(() => false);
+    }
+    if (!clicked) {
+      log.debug('  卡片无法点击（可能已被移出 DOM）');
+      return false;
+    }
 
-    const popupPromise = page.context().waitForEvent('page', { timeout: 15000 }).catch(() => null);
-    await el.click().catch(() => {});
     const popup = await popupPromise;
-
     if (popup) {
       // 新标签页：这就是真人的行为路径
       await popup.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => {});
@@ -428,14 +551,66 @@ export async function doAllDashboardTasks(page, cfg) {
       await popup.mouse.wheel(0, rand(300, 900)).catch(() => {});
       await sleep(rand(1500, 3000));
       await popup.close().catch(() => {});
-      return { ok: true, note: '已通过点击卡片在新标签页完成' };
+      return true;
     }
 
     // 没有开新标签页，说明是站内跳转
     await sleep(rand(3000, 5000));
     await page.mouse.wheel(0, rand(300, 900)).catch(() => {});
     await sleep(rand(1500, 2500));
-    return { ok: true, note: '已在当前标签页完成' };
+    return true;
+  };
+
+  /**
+   * 回读校验：只有仪表盘上真的变成「已完成」才算成功。
+   *
+   * 原实现点完立刻返回 ok —— 点击异常被 catch 吞掉、等不到新标签页也当成功、
+   * 函数结尾无条件 ok:true。于是「点空了」也会写「已完成」，而任务还挂在页面上，
+   * 用户只能自己再去手点一遍。这就是「软件跑了但还得手动补」的根因。
+   */
+  const verifyDailysetTask = async (task, baseline) => {
+    const after = await readDailyset(page, { reload: true });
+    return judgeDailysetProgress(after, task.title, baseline);
+  };
+
+  /**
+   * 按「真人行为」执行任务：在仪表盘上点击卡片本身（target=_blank 会开新标签页）。
+   * 直接 page.goto 到目标 URL 时，服务端的归属判定可能不认，导致任务不记积分。
+   *
+   * 每日活动（origin=dailyset）点击后会回读校验，失败重试一次，仍失败则如实返回失败，
+   * 交由外层决定是否退回「直接访问」。
+   */
+  const clickOnDashboard = async (task, baseline) => {
+    await safeGoto(page, DASHBOARD, { timeout: 60000 });
+    await sleep(rand(2000, 3500));
+
+    let el = await locateTask(task);
+    if (!el) return { ok: false, note: '未在仪表盘上找到该任务卡片' };
+
+    const clicked = await clickOnce(el);
+    if (!clicked) return { ok: false, note: '点击卡片失败' };
+
+    // 新手引导等区块暂不可靠回读，保持原行为，但明确标注「未校验」
+    if (task.origin !== 'dailyset') {
+      return { ok: true, note: '已点击卡片（该区块未做回读校验）', verified: false };
+    }
+
+    const first = await verifyDailysetTask(task, baseline);
+    if (first.ok) return first;
+
+    // 第一次可能是渲染竞态导致的空点击，重试一次
+    log.warn(`  首次点击未确认生效（${first.note}），重试一次…`);
+    await safeGoto(page, DASHBOARD, { timeout: 60000 }).catch(() => {});
+    await sleep(rand(2000, 3200));
+
+    el = await locateTask(task).catch(() => null);
+    if (!el) {
+      const again = await verifyDailysetTask(task, baseline);
+      return again.ok ? again : { ok: false, note: '重试时卡片已消失，且未能确认完成' };
+    }
+
+    if (!(await clickOnce(el))) return { ok: false, note: '重试点击失败' };
+    return verifyDailysetTask(task, baseline);
   };
 
   let info;
@@ -447,9 +622,39 @@ export async function doAllDashboardTasks(page, cfg) {
   }
 
   const all = info.tasks || [];
-  const pending = all.filter((t) => !t.done);
+  const rawPending = all.filter((t) => !t.done);
+  const alreadyDone = rawPending.filter((t) => skip.has(titleKey(t.title)));
+  const userSkips = listSkips();
+  const userSkip = rawPending.filter((t) => matchesSkip(t.title || t.text, userSkips));
+  const pending = rawPending
+    .filter((t) => !skip.has(titleKey(t.title)))
+    .filter((t) => !matchesSkip(t.title || t.text, userSkips));
+  result.userSkipped = userSkip.map((t) => ({ title: t.title, points: t.points, href: t.href }));
   result.totalPending = pending.length;
   result.pending = pending.map((t) => ({ title: t.title, points: t.points, progress: t.progress, origin: t.origin, kind: t.kind }));
+
+  if (userSkip.length) {
+    log.info(`仪表盘任务：${userSkip.length} 项按「永不执行」清单跳过（${userSkip.map((t) => t.title).join('、')}）。`);
+  }
+
+  if (alreadyDone.length) {
+    log.info(`仪表盘任务：${alreadyDone.length} 项今天已确认完成过，本次跳过（断点续跑）：${alreadyDone.map((t) => t.title).join('、')}`);
+  }
+
+  /*
+   * 每日活动的校验基线。
+   * 直接复用 inspect 的结果会有口径差异（inspect 会把多个区块合并去重），
+   * 所以这里用**同一个函数**再读一次仪表盘，保证「判定完成」和「判失败」用的是同一把尺。
+   * 此时页面就停在仪表盘上，reload=false，几乎不额外耗时。
+   */
+  let dailysetBaseline = null;
+  if (pending.some((t) => t.origin === 'dailyset')) {
+    const ds = await readDailyset(page, { reload: false }).catch(() => null);
+    if (ds && ds.found) {
+      dailysetBaseline = { total: ds.total, doneCount: ds.doneCount };
+      log.debug(`每日活动基线：${ds.doneCount}/${ds.total} 已完成（${ds.counter || '—'}）`);
+    }
+  }
 
   // 全部待办任务一览（便于核对到底漏没漏）
   if (pending.length) {
@@ -458,11 +663,17 @@ export async function doAllDashboardTasks(page, cfg) {
       log.info(`   · [${t.origin}] ${t.title}${t.points ? ` +${t.points}` : ''}${t.progress ? ` (${t.progress})` : ''}`);
     }
   } else {
-    log.info('没有待完成的任务。');
+    log.info(userSkip.length
+      ? `没有要做的任务（剩下 ${userSkip.length} 项在「永不执行」清单里）。`
+      : '没有待完成的任务。');
     return result;
   }
 
   for (const task of pending) {
+    if (isCancelRequested()) {
+      log.warn(`仪表盘任务已中断（已处理 ${result.completed}/${pending.length} 项）。`);
+      break;
+    }
     // 设定奖励目标需要挑选礼品卡并确认，属于人工操作
     if (task.kind === 'reward-goal') {
       result.skipped.push(task);
@@ -506,26 +717,43 @@ export async function doAllDashboardTasks(page, cfg) {
        * 若卡片点击失败，再退回直接访问 URL。
        */
       log.step(`执行每日任务：「${task.title}」${task.points ? ` +${task.points}` : ''}`);
-      let done = false;
+      let verified = false;
+      let note = '';
       try {
-        const r = await clickOnDashboard(task);
+        const r = await clickOnDashboard(task, dailysetBaseline);
+        note = r.note;
         if (r.ok) {
           log.info(`  ${r.note}`);
-          done = true;
+          verified = true;
         } else {
           log.info(`  ${r.note}，改用直接访问`);
         }
       } catch (err) {
-        log.info(`  卡片点击失败（${err.message}），改用直接访问`);
+        note = `卡片点击异常：${err.message}`;
+        log.info(`  ${note}，改用直接访问`);
       }
 
-      if (!done) {
+      /*
+       * 回退：直接访问目标 URL。
+       * 服务端不一定认这种归属（所以才优先点卡片），因此访问后**仍要回读确认**，
+       * 不能像以前那样只要 goto 成功就记「已完成」。
+       */
+      if (!verified) {
         try {
           await safeGoto(page, task.href, { timeout: 45000 });
           await sleep(rand(2500, 4500));
           await page.mouse.wheel(0, rand(300, 800)).catch(() => {});
           await sleep(rand(1200, 2200));
-          done = true;
+
+          if (task.origin === 'dailyset') {
+            const v = await verifyDailysetTask(task, dailysetBaseline);
+            verified = v.ok;
+            note = v.ok ? '已确认完成（直接访问后回读）' : `直接访问后仍未生效：${v.note}`;
+            log.info(`  ${note}`);
+          } else {
+            verified = true;
+            note = '已直接访问（该区块未做回读校验）';
+          }
         } catch (err) {
           log.warn(`  任务执行失败：${err.message}`);
           result.items.push({ title: task.title, ok: false, error: err.message, kind: task.kind });
@@ -533,13 +761,24 @@ export async function doAllDashboardTasks(page, cfg) {
         }
       }
 
-      result.completed += 1;
-      result.items.push({ title: task.title, ok: true, points: task.points, kind: task.kind });
+      if (verified) {
+        result.completed += 1;
+        result.verified += 1;
+        result.items.push({ title: task.title, ok: true, points: task.points, kind: task.kind, note });
+        opts.onDone?.(task.title);
+      } else {
+        // 如实记失败：以前这里无条件记成功，于是「点了没生效」被当成已完成
+        result.failed += 1;
+        result.items.push({ title: task.title, ok: false, points: task.points, kind: task.kind, note });
+        log.warn(`  「${task.title}」未确认完成（${note}），需要补做。`);
+      }
     } else {
       log.step(`执行任务：「${task.title}」${task.points ? ` +${task.points}` : ''}（${task.href.slice(0, 60)}）`);
       const r = await visitTask(page, task);
-      if (r.ok) result.completed += 1;
-      else log.warn(`  任务执行失败：${r.note}`);
+      if (r.ok) {
+        result.completed += 1;
+        opts.onDone?.(task.title);
+      } else log.warn(`  任务执行失败：${r.note}`);
       result.items.push({ ...r, kind: task.kind, ok: r.ok });
     }
 
@@ -547,8 +786,12 @@ export async function doAllDashboardTasks(page, cfg) {
   }
 
   /*
-   * 收尾复核：任务完成后重新读取一次，给出「还剩哪些」的真实结论。
+   * 收尾复核：给出「还剩哪些」的真实结论。
    * 每日活动的 +10 与新手任务入账有延迟，因此这里只做一次快速复核。
+   *
+   * 关键：每日活动的剩余项**必须以仪表盘 #dailyset 为准**。
+   * /earn 的 #moreactivities 里根本没有这 3 项，拿它统计永远是 0 —— 看着全绿，
+   * 实际上有没有做完根本没人核对（这正是「软件跑完还得自己手点」的另一半原因）。
    */
   try {
     await sleep(2500);
@@ -560,8 +803,36 @@ export async function doAllDashboardTasks(page, cfg) {
     result.remaining = stillPending.length;
     result.completedVerified = (after.tasks || []).filter((t) => t.done).length;
 
+    // 每日活动逐项回读（与点击校验用同一个函数，口径一致）
+    const ds = await readDailyset(page, { reload: false }).catch(() => null);
+    if (ds && ds.found) {
+      result.dailysetAfter = ds.items.map((i) => ({ title: i.title, done: i.done, href: i.href }));
+      result.dailysetCounter = ds.counter;
+      const left = ds.items.filter((i) => !i.done);
+      if (left.length) {
+        log.warn(`每日活动复核（${ds.counter || '—'}）：仍有 ${left.length} 项未完成 —— ${left.map((i) => i.title).join('、')}`);
+      } else if (ds.items.length) {
+        log.success(`每日活动已全部完成（${ds.counter || `${ds.items.length}/${ds.items.length}`}）。`);
+      }
+    }
+
     // 更新需要人工处理的任务（含执行后仍未完成的）
     const manual = stillPending.filter((t) => t.kind === 'reward-goal' || !t.href);
+    /*
+     * 本次「点了但回读确认未生效」的每日活动项，必须单独列出来。
+     * 以前它们被当成成功，用户只能自己发现并手点；现在明确告诉他要补哪几项。
+     */
+    for (const f of (result.items || [])) {
+      if (f.ok !== false || f.kind !== 'search') continue;
+      if (manual.some((m) => m.title === f.title)) continue;
+      manual.push({
+        title: f.title,
+        points: f.points,
+        href: f.href || null,
+        kind: f.kind,
+        reason: f.note || '已点击但确认未生效',
+      });
+    }
     result.skipped = manual;
   } catch { /* 复核失败不影响主流程 */ }
 
@@ -585,6 +856,7 @@ export async function doQuizzes(page) {
     const tasks = await fetchEarnTasks(page);
     const quizzes = tasks.filter((t) => !t.done && /quiz|测验|问答|问答|小测/i.test(t.text));
     for (const q of quizzes.slice(0, 5)) {
+      if (isCancelRequested()) break;
       result.attempted += 1;
       log.step(`尝试完成测验：${q.title || q.href.slice(0, 50)}`);
       await safeGoto(page, q.href, { timeout: 45000 }).catch(() => {});
@@ -614,10 +886,14 @@ export async function doQuizzes(page) {
 }
 
 /** 读取奖励仪表盘的可用积分（领取校验用） */
-async function dashboardPoints(page) {
+async function dashboardPoints(page, opts = {}) {
   try {
-    await safeGoto(page, DASHBOARD, { timeout: 60000 });
-    await page.waitForTimeout(3500);
+    if (opts.reuse === true) {
+      await waitDashboardReady(page, 10000);
+    } else {
+      await safeGoto(page, DASHBOARD, { timeout: 60000 });
+      await page.waitForTimeout(3500);
+    }
     const v = await page.evaluate(() => {
       const txt = (el) => (el ? (el.innerText || '').replace(/\s+/g, ' ').trim() : '');
       const el = document.querySelector('a[href*="/redeem"] p.text-pageHeader');
@@ -636,11 +912,15 @@ async function dashboardPoints(page) {
  * 领取「可领取」积分
  * 校验：页面成功提示 或 可用积分增加 或 可领取卡片消失（任一成立即判定成功）
  */
-export async function claimPoints(page) {
+export async function claimPoints(page, opts = {}) {
   const result = { claimed: false, amount: null, message: '', pointsBefore: null, pointsAfter: null };
   try {
-    await safeGoto(page, DASHBOARD, { timeout: 60000 });
-    await page.waitForTimeout(4000);
+    if (opts.reuse === true) {
+      await waitDashboardReady(page);
+    } else {
+      await safeGoto(page, DASHBOARD, { timeout: 60000 });
+      await page.waitForTimeout(4000);
+    }
 
     const claimCard = await page.evaluate(() => {
       const txt = (el) => (el ? (el.innerText || '').replace(/\s+/g, ' ').trim() : '');
@@ -710,6 +990,7 @@ export async function claimPoints(page) {
     }).catch(() => []);
 
     for (let round = 0; round < MAX_CLAIM_ROUNDS; round++) {
+      if (isCancelRequested()) break;
       const pendingBefore = await readPendingLabels();
       if (!pendingBefore.length) break;   // 没有待领取项了
 
@@ -817,11 +1098,15 @@ export async function claimPoints(page) {
  *   唯一的链接是 App 下载地址 https://bingapp.microsoft.com/bing。
  *   因此这里只做「准确检测 + 明确提示」，不伪造完成动作。
  */
-export async function checkMobileApp(page, cfg) {
+export async function checkMobileApp(page, cfg, opts = {}) {
   const result = { applicable: true, done: null, total: null, remaining: null, canAutoDo: false, message: '' };
   try {
-    await safeGoto(page, DASHBOARD, { timeout: 60000 });
-    await page.waitForTimeout(4000);
+    if (opts.reuse === true) {
+      await waitDashboardReady(page);
+    } else {
+      await safeGoto(page, DASHBOARD, { timeout: 60000 });
+      await page.waitForTimeout(4000);
+    }
 
     const card = await page.evaluate(() => {
       const txt = (el) => (el ? (el.innerText || '').replace(/\s+/g, ' ').trim() : '');

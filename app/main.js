@@ -1,6 +1,6 @@
 /**
  * 主入口
- *   node app/main.js                    启动控制台（默认，按计划自动执行所有账号）
+ *   node app/main.js                    启动控制台（默认，按未完成状态自动补跑）
  *   node app/main.js --once             立即执行一次后退出
  *   node app/main.js --once --all       依次执行全部启用的账号
  *   node app/main.js --account=acc-2 ... 指定账号（配合 --once / --login）
@@ -22,9 +22,11 @@ import {
 } from './config.js';
 import { loadState, saveState } from './store.js';
 import { runOnce } from './runner.js';
-import { startScheduler } from './scheduler.js';
+import { startAutopilot, stopAutopilot } from './autopilot.js';
 import { createServer } from './server.js';
-import { startTray, stopTray, setTrayEnabled, setAutostart, checkTrayHealth } from './tray.js';
+import {
+  startTray, stopTray, setTrayEnabled, setAutostart, checkTrayHealth, autostartInfo,
+} from './tray.js';
 import { guideLogin, closeBrowser } from './browser.js';
 
 const args = process.argv.slice(2);
@@ -154,7 +156,7 @@ async function modeListAccounts() {
       + `  ${a.enabled === false ? '[已停用]' : '[启用]'}`
       + `  登录:${st.account?.signedIn ? '是' : '否'}`
       + `  积分:${st.account?.points ?? '—'}`
-      + `  定时:${settings.application.schedule.enabled === false ? '关闭' : settings.application.schedule.dailyTimes.join('/')}`
+      + `  自动补跑:${settings.application.autopilot?.enabled === false ? '关闭' : '开启'}`
       + `  搜索上限:${cfg.search.maxSearches}${cfg.search.mobileMode ? ' 移动端' : ''}`);
   }
   process.exit(0);
@@ -193,7 +195,7 @@ async function modeStatus() {
       totalPointsEarned: st.totalPointsEarned || 0,
     };
   });
-  console.log(JSON.stringify({ schedule: settings.application.schedule, accounts }, null, 2));
+  console.log(JSON.stringify({ autopilot: settings.application.autopilot || {}, accounts }, null, 2));
   process.exit(0);
 }
 
@@ -205,13 +207,13 @@ async function modeTrayOnly() {
     process.exit(0);
   }
   writeLock();
-  startScheduler();
+  startAutopilot();
   await startTray();
   log.info('后台托盘模式已启动。');
   setInterval(() => { /* 守护 */ }, 1 << 30);
 }
 
-/** 默认模式：控制台 + 调度器 + 托盘 */
+/** 默认模式：控制台 + 自动补跑 + 托盘 */
 async function modeConsole() {
   ensureDirs();
   const settings = loadSettings();
@@ -219,12 +221,19 @@ async function modeConsole() {
 
   const lock = readLock();
   if (lock) {
-    log.warn(`检测到程序已在运行（PID ${lock.pid}）。`);
     if (await consoleAlreadyRunning(port)) {
+      log.warn(`检测到程序已在运行（PID ${lock.pid}）。`);
       log.info('正在打开已运行的控制台页面…');
       openUrl(`http://127.0.0.1:${port}`);
+      process.exit(0);
     }
-    process.exit(0);
+    /*
+     * 锁里的 pid 还活着、端口却没起来——多半是上次异常关机（或强制结束进程）
+     * 留下的残留锁，pid 被系统分配给了别的进程，process.kill(pid, 0) 依然成功。
+     * 以前这种情况会直接「已在运行，本进程退出」，用户看到的就是开机后什么都没发生。
+     * 端口不通就当残留锁处理，继续正常启动。
+     */
+    log.warn(`锁文件指向的进程（PID ${lock.pid}）仍在，但端口 ${port} 无响应，按残留锁处理。`);
   }
 
   if (await consoleAlreadyRunning(port)) {
@@ -245,32 +254,64 @@ async function modeConsole() {
     process.exit(1);
   }
 
-  startScheduler();
+  startAutopilot();
 
-  if (settings.application.server?.openOnStart !== false) {
+  /*
+   * 静默启动：后台自动完成开启时，开机后不再自动弹出控制台网页。
+   * 用户要看的只是「跑完了没有」，那由系统通知负责；控制台需要时自己打开。
+   */
+  const quietStart = settings.application.autopilot?.enabled !== false
+    && settings.application.autopilot?.quiet !== false;
+  if (settings.application.server?.openOnStart !== false && !quietStart) {
     setTimeout(() => openUrl(url), 600);
+  } else if (quietStart) {
+    log.info('静默模式（后台自动完成已开启）：启动时不打开控制台页面，需要时手动访问上面的地址。');
   }
 
-  const booting = fs.existsSync(STARTUP_FLAG);
-  if (booting) { try { fs.unlinkSync(STARTUP_FLAG); } catch { /* 忽略 */ } }
+  // 旧版 boot.bat 会留一个 data\.booting 标记，这里顺手清掉，避免老用户目录里越积越脏
+  if (fs.existsSync(STARTUP_FLAG)) { try { fs.unlinkSync(STARTUP_FLAG); } catch { /* 忽略 */ } }
 
   if (settings.application.tray?.enabled !== false) {
     setTimeout(() => {
       startTray().then(async () => {
         setTimeout(async () => {
           const h = await checkTrayHealth();
-          if (!h.alive) log.warn('托盘未成功启动，可稍后在设置中重新开启。');
+          if (!h.alive) log.warn('托盘未成功启动，可在「设置 → 系统托盘」点「重启托盘」再试。');
           else log.debug('托盘进程探活正常，PID=' + h.pid);
         }, 3000);
       });
     }, 1500);
+
+    /*
+     * 托盘自愈：PowerShell 托盘有可能被杀软、系统更新或用户误关结束掉，
+     * 之后再也没人管，任务栏里就一直没图标。每分钟探一次，掉了就拉起来。
+     */
+    setInterval(async () => {
+      const cfg = loadSettings().application?.tray;
+      if (cfg?.enabled === false) return;
+      const h = await checkTrayHealth().catch(() => ({ alive: true }));
+      if (!h.alive) {
+        log.warn('检测到系统托盘已退出，正在重新启动…');
+        await startTray().catch(() => {});
+      }
+    }, 60 * 1000).unref();
   }
 
-  if (settings.application.tray?.autostart !== false && !booting) {
-    const startupDir = path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
-    const lnk = path.join(startupDir, 'Microsoft Rewards 自动签到.lnk');
-    if (startupDir && fs.existsSync(startupDir) && !fs.existsSync(lnk)) {
-      await setAutostart(true).catch(() => {});
+  /*
+   * 每次启动核对一次开机自启。
+   *
+   * 以前是「文件不存在才补」，于是旧版本写坏的快捷方式（目标写成 node.exe）
+   * 一直躺在那儿，界面显示「已注册」，开机却永远起不来。现在由 autostartInfo()
+   * 连目标/参数一起核对，对不上就重建；重建失败的原因会进日志，设置页也会显示。
+   */
+  if (settings.application.tray?.autostart !== false) {
+    const info = autostartInfo();
+    if (!info.ok) {
+      log.info('正在注册开机自启（' + (info.reason || '尚未注册') + '）…');
+      const r = await setAutostart(true).catch((err) => ({ ok: false, error: err.message }));
+      if (!r.ok) {
+        log.warn('开机自启注册失败：' + (r.error || '未知原因') + '，可在设置页点「注册开机自启」重试。');
+      }
     }
   }
 
@@ -283,7 +324,7 @@ async function modeConsole() {
   if (notLoggedIn.length) {
     log.warn(`以下账号尚未登录，请在控制台点击「登录」：${notLoggedIn.map((a) => a.label).join('、')}`);
   }
-  log.info('保持本进程运行即可按计划自动执行；可关闭控制台页面，程序会继续在托盘后台运行。');
+  log.info('保持本进程运行即可自动补跑未完成账号；可关闭控制台页面，程序会继续在托盘后台运行。');
   log.info(`控制台地址：${url}`);
   log.info('──────────────────────────────────────────');
 }
@@ -332,10 +373,7 @@ async function shutdown(signal) {
   if (exiting) return;
   exiting = true;
   log.info(`收到 ${signal}，正在退出…`);
-  try {
-    const { stopScheduler } = await import('./scheduler.js');
-    stopScheduler();
-  } catch { /* 忽略 */ }
+  stopAutopilot();
   await closeBrowser().catch(() => {});
   clearLock();
   process.exit(0);

@@ -2,28 +2,23 @@
 #  敏感 / 运行时数据 —— 绝对不要提交
 # ============================================================
 
-# 浏览器登录态（含账号 Cookie，泄露等于交出账号）
-# 用 * 覆盖 browser-profile 及各种变体（如 browser-profile-mobiletest）
-data/accounts/*/browser-profile*/
-data/accounts/*/browser-profile*/**
+# data/ 目录整体为运行时数据（账号配置、Cookie、浏览器 profile、状态、通知临时文件、日志等），
+# 默认全部忽略，只保留占位文件，防止新增的运行时文件被误提交。
+data/*
+!data/.gitkeep
 
 # 导出的备份文件：可能包含登录态与账号数据，绝不提交
 backups/
 *.mrabackup.zip
 
-# 账号配置与运行数据（含账号名、积分、历史）
-data/settings.json
-data/state.json
-data/app.lock
-data/tray.pid
-data/.booting
-data/accounts/*/state.json
-data/accounts/*/screenshots/
-data/accounts/*/queries.txt
-
-# 日志（可能包含账号名与页面内容）
-data/logs/
+# 日志与截图
 *.log
+/*.png
+ui-*.png
+
+# 编辑器 / AI 工具会话与评审产物
+.workbuddy/
+.impeccable/
 
 # 旧版单账号配置（可能含个人设置）
 config.json

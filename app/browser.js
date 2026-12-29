@@ -9,8 +9,8 @@ import {
   ensureDirs, accountProfileDir, accountShotDir, sanitizeId,
 } from './paths.js';
 import { log } from './logger.js';
-import { getCurrentAccountId } from './config.js';
-import { homeValueMismatch } from './rewards.js';
+import { getCurrentAccountId, getAccount, resolveAccountConfig } from './config.js';
+import { isLoggingIn, markLoggingIn } from './locks.js';
 
 const WIN_CANDIDATES = {
   msedge: [
@@ -83,8 +83,19 @@ export async function launchBrowser(cfg, opts = {}) {
   // 该账号已有打开的上下文 -> 复用
   const existing = contexts.get(accountId);
   if (existing) {
-    log.debug(`复用账号 ${accountId} 已打开的浏览器`);
-    return { context: existing.context, kind: existing.kind, accountId, reused: true };
+    /*
+     * 登录引导必须用可见窗口。如果这个账号的上下文是后台（headless）模式
+     * ——比如刚刷新过账户还没关——直接复用会让用户「点了登录却什么窗口都没有」，
+     * 然后等四分钟超时。这里先关掉后台实例，再开可见窗口。
+     */
+    if (opts.forceHeaded && existing.headless) {
+      log.info(`账号 ${accountId} 当前是后台浏览器，切换为可见窗口以便登录…`);
+      contexts.delete(accountId);
+      await existing.context.close().catch(() => {});
+    } else {
+      log.debug(`复用账号 ${accountId} 已打开的浏览器`);
+      return { context: existing.context, kind: existing.kind, accountId, reused: true };
+    }
   }
 
   ensureDirs(accountId);
@@ -107,6 +118,9 @@ export async function launchBrowser(cfg, opts = {}) {
       ...headlessArgs,
       '--no-first-run',
       '--no-default-browser-check',
+      // 上次窗口被强杀时会弹「恢复页面」气泡，看起来像窗口自己在跳，直接抑制
+      '--disable-session-crashed-bubble',
+      '--hide-crash-restore-bubble',
       '--disable-blink-features=AutomationControlled',
       '--disable-features=Translate,OptimizationHints,msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion',
       `--lang=${bcfg.locale || 'zh-CN'}`,
@@ -127,7 +141,7 @@ export async function launchBrowser(cfg, opts = {}) {
   log.debug(`该账号配置目录：${profileDir}`);
 
   const context = await chromium.launchPersistentContext(profileDir, options);
-  contexts.set(accountId, { context, kind });
+  contexts.set(accountId, { context, kind, headless });
 
   context.setDefaultTimeout(bcfg.timeoutMs || 45000);
   context.setDefaultNavigationTimeout(bcfg.timeoutMs || 45000);
@@ -148,17 +162,25 @@ export async function launchBrowser(cfg, opts = {}) {
 
 /**
  * 关闭浏览器
- * @param {string} [accountId] 指定账号；不传则关闭所有账号的浏览器
+ * @param {string} [accountId] 指定账号；不传则关闭所有**空闲**账号的浏览器
+ *
+ * 注意：不传 accountId 时不会动「正在登录」的账号。以前只要有一个任务或一次刷新
+ * 结束就 closeBrowser() 全关，会把用户正在操作的登录窗口一起关掉——表现就是
+ * 「窗口突然没了」或「页面跑到一半被掐断」。
  */
 export async function closeBrowser(accountId) {
   const ids = accountId ? [resolveAccount(accountId)] : [...contexts.keys()];
   for (const id of ids) {
+    if (!accountId && isLoggingIn(id)) {
+      log.debug(`账号 ${id} 正在登录，跳过关闭浏览器`);
+      continue;
+    }
     const entry = contexts.get(id);
     if (!entry) continue;
     contexts.delete(id);
     try {
+      // 关闭成功的日志由 context 的 'close' 事件统一打（这里再打一条会重复）
       await entry.context.close();
-      log.debug(`账号 ${id} 的浏览器已关闭`);
     } catch (err) {
       log.warn(`关闭账号 ${id} 的浏览器出错:`, err.message);
     }
@@ -186,6 +208,56 @@ export async function screenshot(name = 'shot', accountId = null) {
   } catch {
     return null;
   }
+}
+
+/**
+ * 用**某个账号自己的配置目录**打开可见窗口并跳到指定页面。
+ *
+ * 为什么需要它：评论、邀请好友、绑定桌面 App 这类任务只能本人点，但直接用系统
+ * Chrome 打开时用的是 Chrome 默认配置里的登录态——永远是同一个账号，于是出现
+ * 「点开的是 A 的页面，却要给 B 做任务」。这里走的是该账号专属的 browser-profile，
+ * 打开的页面天然就是这个账号的身份，不会再串号。
+ *
+ * 窗口开着期间把该账号标记为「手动占用」，调度器与手动执行都不会来抢这个窗口
+ * （否则一轮定时任务会把用户正在操作的页面导航走）。关掉窗口即自动解除。
+ */
+export async function openForAccount(accountId, targetUrl) {
+  const id = resolveAccount(accountId);
+  const acc = getAccount(id);
+  if (!acc) throw new Error('账号不存在：' + id);
+  const url = String(targetUrl || '').trim() || 'https://rewards.bing.com/dashboard';
+  if (!/^https?:\/\//i.test(url)) throw new Error('只支持 http / https 链接');
+
+  const cfg = resolveAccountConfig(id);
+  const { context, reused } = await launchBrowser(
+    { ...cfg, browser: { ...(cfg.browser || {}), headless: false } },
+    { forceHeaded: true },
+  );
+  const page = await getPage(context);
+  log.info(`用账号 [${acc.label}] 自己的登录态打开：${url}`);
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 })
+    .catch((e) => log.warn('页面打开较慢（已忽略）：' + String(e.message).split('\n')[0]));
+
+  markLoggingIn(id, true);
+  /*
+   * 窗口开着期间标记为「手动占用」，调度器不会来抢。
+   * 但用户很可能开完就忘了关——那样这个账号会永远排在调度之外，而且毫无提示。
+   * 所以再加一道保险：30 分钟后自动解除占用（关窗口会立刻解除）。
+   */
+  const autoRelease = setTimeout(() => {
+    if (isLoggingIn(id)) {
+      markLoggingIn(id, false);
+      log.info(`账号 ${id} 的手动窗口已开了 30 分钟，自动解除占用（窗口不会被关掉，可继续用）。`);
+    }
+  }, 30 * 60 * 1000);
+  if (autoRelease.unref) autoRelease.unref();
+
+  context.once('close', () => {
+    clearTimeout(autoRelease);
+    markLoggingIn(id, false);
+    log.debug(`账号 ${id} 的手动窗口已关闭`);
+  });
+  return { ok: true, accountId: id, url: page.url(), reused };
 }
 
 /* ---------------- 登录态 ---------------- */
@@ -327,12 +399,124 @@ export async function signOut(cfg, onProgress = () => {}) {
   return { ok: signedOut, cleared };
 }
 
+/** 读一次 Rewards 仪表盘：积分 / 是否出现登录入口 / 页面上的身份名 */
+async function readRewardsDashboard(page, timeout = 45000) {
+  await page.goto('https://rewards.bing.com/dashboard', { waitUntil: 'domcontentloaded', timeout }).catch(() => {});
+  await page.waitForTimeout(3000);
+  return await page.evaluate(() => {
+    const body = document.body?.innerText || '';
+    const clean = (el) => (el ? (el.innerText || '').replace(/\s+/g, ' ').trim() : '');
+    const avail = document.querySelector('a[href*="/redeem"] p.text-pageHeader');
+    const points = avail ? Number(clean(avail).replace(/[^\d]/g, '')) : null;
+    const signInHint = /登录后|登录以赚取奖励|Sign in to earn|使用 Microsoft 帐户登录|立即登录/.test(body);
+    const name = clean(document.querySelector('p.pii, p[class*="pii"]'));
+    return { points, signInHint, name, host: location.host };
+  }).catch(() => null);
+}
+
+/**
+ * 静默探测某账号当前是否已登录、页面上是谁。
+ * 用**无窗口**上下文，屏幕上不会弹出任何东西；查完立刻关掉。
+ */
+export async function probeSignedIn(cfg) {
+  const accountId = resolveAccount(cfg?.account?.id);
+  let launched = false;
+  try {
+    const { context } = await launchBrowser({ ...cfg, browser: { ...(cfg.browser || {}), headless: true } });
+    launched = true;
+    const page = await getPage(context);
+    const st = await readRewardsDashboard(page, 40000);
+    const signedIn = !!(st && !st.signInHint && st.points != null);
+    return { signedIn, name: st?.name || null, points: st?.points ?? null };
+  } catch (err) {
+    return { signedIn: false, error: err.message };
+  } finally {
+    if (launched) await closeBrowser(accountId).catch(() => {});
+  }
+}
+
+/**
+ * 判断「页面上的身份」与「这个账号应有的邮箱」是不是同一个。
+ * 返回 same / different / unknown —— unknown 时不打扰用户（名字可能是昵称，不能硬判）。
+ */
+function identityVerdict(expectedEmail, name) {
+  const e = String(expectedEmail || '').trim().toLowerCase();
+  const n = String(name || '').trim().toLowerCase();
+  if (!e || !n) return 'unknown';
+  if (n.includes(e)) return 'same';
+  const local = e.split('@')[0];
+  if (local && (n.includes(local) || local.includes(n))) return 'same';
+  // 页面上明摆着是另一个邮箱，才算「确定是别的账号」
+  if (n.includes('@')) return 'different';
+  return 'unknown';
+}
+
 /**
  * 引导用户手动登录：打开可见窗口，等待登录完成
  */
 export async function guideLogin(cfg, onProgress = () => {}, timeoutMs = 4 * 60 * 1000) {
+  const accountId = resolveAccount(cfg?.account?.id);
+  const label = cfg?.account?.label || accountId;
+  const expected = cfg?.account?.emailHint || '';
+
+  /*
+   * 这个账号已经有窗口开着，就绝不再开第二个。
+   * 用同一个 browser-profile 开第二次，Chromium 会把新窗口挂到已有实例上，
+   * 或者直接报 profile 占用 —— 用户看到的就是「窗口乱跳 / 开一半没了」。
+   */
+  const existing = contexts.get(accountId);
+  if (existing) {
+    return {
+      ok: false,
+      message: `账号 [${label}] 已经有一个${existing.headless ? '后台' : ''}窗口开着。`
+        + '要重新登录，请先关掉它（或点「重置登录」）。',
+    };
+  }
+
+  /*
+   * 先**静默**查一次：这个配置目录其实是不是已经登录了？
+   *
+   * 以前直接开可见窗口再去页面里轮询「是否登录成功」，可这个账号早就登录着，
+   * 第一轮（3 秒后）就判定成功 -> 顺手开个 cn.bing.com 后台标签核对积分 -> 1.2 秒后
+   * closeBrowser() 把整个窗口关掉。用户看到的就是「点了登录，立马弹出一个别的必应
+   * 页面，然后整个 Edge 自己关了」。
+   *
+   * 现在改成：无窗口探一下。已登录就什么都不开，直接告诉你「本来就已经登录了」；
+   * 没登录才开可见窗口。
+   */
+  onProgress('正在检查该账号当前的登录状态…');
+  const probe = await probeSignedIn(cfg).catch(() => null);
+
+  if (probe && probe.signedIn) {
+    const verdict = identityVerdict(expected, probe.name);
+    const who = probe.name ? `页面显示：${probe.name}` : '页面上没显示账号名';
+    const pts = probe.points != null ? `，当前 ${probe.points} 分` : '';
+    return {
+      ok: true,
+      alreadySignedIn: true,
+      name: probe.name || null,
+      points: probe.points ?? null,
+      identity: verdict,
+      message: verdict === 'different'
+        ? `[${label}] 的浏览器里现在登的是「${probe.name}」，不是 ${expected}${pts}。`
+          + '要换成这个账号，请先点「重置登录」再点「登录」。'
+        : `[${label}] 本来就已经登录着（${who}${pts}），不需要重复登录。`,
+    };
+  }
+
   onProgress('正在打开浏览器窗口，请在弹出的窗口中登录你的 Microsoft 账号…');
-  const { context } = await launchBrowser(cfg, { forceHeaded: true });
+  /*
+   * 刚才那个无窗口探测会关掉自己的上下文；Chromium 释放 profile 锁偶尔慢半拍，
+   * 紧接着开可见窗口可能报「profile 正在使用」。这里重试一次，避免用户莫名其妙点第二次。
+   */
+  let context;
+  try {
+    ({ context } = await launchBrowser(cfg, { forceHeaded: true }));
+  } catch (err) {
+    log.warn('打开登录窗口失败，1 秒后重试：' + String(err.message).split('\n')[0]);
+    await new Promise((r) => setTimeout(r, 1000));
+    ({ context } = await launchBrowser(cfg, { forceHeaded: true }));
+  }
   const page = await getPage(context);
 
   // login.live.com 在自动化环境下可能返回 HTTP/2 协议错误，故用 Rewards 页作入口
@@ -352,23 +536,18 @@ export async function guideLogin(cfg, onProgress = () => {}, timeoutMs = 4 * 60 
 
       const host = safeHost();
 
-      // 仅在登录页、且只尝试一次，帮用户点选已保存的账号磁贴（不代替输入凭据）
+      /*
+       * 这里**故意不自动点选**「已保存的账号」磁贴。
+       *
+       * 以前会帮用户点第一个磁贴，结果有两个问题：
+       *   1. 页面上明明有几个账号，软件替你选了第一个——选的往往不是你想登的那个，
+       *      而且登进去之后一切看起来都正常，只是积分全算到别人头上；
+       *   2. 那次点击会让页面立刻跳走，用户看到的就是「窗口自己跳来跳去」。
+       * 现在只提示，由你自己点选要登录的账号。
+       */
       if (!autoClicked && /login\.live\.com|login\.microsoftonline\.com|login\.microsoft\.com/.test(host)) {
-        const clicked = await page.evaluate(() => {
-          try {
-            const tiles = [...document.querySelectorAll('#tilesHolder .tile, #otherTile, div[data-bid]')]
-              .filter((el) => {
-                const r = el.getBoundingClientRect();
-                return r.width > 60 && r.height > 40;
-              });
-            if (tiles.length) { tiles[0].click(); return true; }
-          } catch { /* 忽略 */ }
-          return false;
-        }).catch(() => false);
-        if (clicked) {
-          autoClicked = true;
-          onProgress('已自动点选浏览器中保存的账号，如需输入密码请手动完成。');
-        }
+        autoClicked = true;
+        onProgress('请在弹出的窗口里点选**本账号**（别选错成其它已保存账号），然后输入密码/完成验证。');
       }
 
       /*
@@ -392,29 +571,24 @@ export async function guideLogin(cfg, onProgress = () => {}, timeoutMs = 4 * 60 
 
       if (loggedIn) {
         onProgress('检测到登录成功，正在保存登录状态…');
-        // 顺带确认必应会话是否也是同一账号（不一致时提示，避免后续搜索算错账号）
-        await page.goto('https://cn.bing.com/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-        await page.waitForTimeout(3500);
-        const headerVal = await page.evaluate(() => {
-          for (const s of ['#id_rh_w', '#rh_rwm', '.points-container', '#id_rc']) {
-            const el = document.querySelector(s);
-            const v = (el?.textContent || '').replace(/[,\s]/g, '');
-            if (el && /^\d{2,7}$/.test(v)) return Number(v);
-          }
-          return null;
-        }).catch(() => null);
-
-        const mismatch = headerVal != null && rewardsState.points != null
-          && homeValueMismatch(headerVal, rewardsState.points);
-        if (mismatch) {
-          onProgress(`注意：必应页头显示 ${headerVal} 分，与本账号的 ${rewardsState.points} 分不一致，`
-            + '说明必应会话可能仍是别的账号。建议在必应首页确认已切换为本账号。');
+        /*
+         * 这里原本还会开一个 cn.bing.com 的后台标签去核对页头积分。
+         * 但在持久化上下文里 newPage() 会在**用户眼前的这个窗口**里弹出一个新标签，
+         * 用户看到的就是「点了登录，又冒出来一个必应页面」。而这层核对能提供的信息
+         * 非常有限（只会得到一个「可能不是同一账号」的提示），却要用一次页面弹出来换，
+         * 不值得，直接去掉。身份核对交给下面的名字比对。
+         */
+        const verdict = identityVerdict(expected, rewardsState.name);
+        if (verdict === 'different') {
+          onProgress(`注意：刚登录的页面显示身份为「${rewardsState.name}」，与这个账号的邮箱 ${expected} 不一致，`
+            + '请确认没有登成别的账号。');
         }
-
-        // 回到 Rewards 页保存状态
-        await page.goto('https://rewards.bing.com/dashboard', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-        await page.waitForTimeout(3000);
-        return { ok: true, name: rewardsState.name || null, bingPoints: headerVal, rewardsPoints: rewardsState.points, sessionMismatch: mismatch };
+        return {
+          ok: true,
+          name: rewardsState.name || null,
+          rewardsPoints: rewardsState.points,
+          identity: verdict,
+        };
       }
 
       if (Date.now() - lastNotice > 20000) {

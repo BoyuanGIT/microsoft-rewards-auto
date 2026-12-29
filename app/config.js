@@ -3,7 +3,7 @@
  *
  * data/settings.json
  * {
- *   application: { schedule, browser, search, tasks, server, tray, advanced },
+ *   application: { autopilot, browser, search, tasks, server, tray, advanced },
  *   accounts: [
  *     { id, label, emailHint, enabled, createdAt,
  *       overrides: { search: {...}, tasks: {...}, browser: {...} } }
@@ -21,18 +21,6 @@ import {
 /* ---------------- 默认值 ---------------- */
 
 export const DEFAULT_APPLICATION = {
-  schedule: {
-    enabled: true,              // 总开关：打开软件即按计划自动执行
-    mode: 'daily',              // daily=每天固定时刻 | interval=每隔 N 分钟
-    dailyTimes: ['09:10'],      // mode=daily 时的执行时刻，支持多个
-    intervalMinutes: 240,       // mode=interval 时的间隔
-    runOnStart: false,          // 软件启动后忽略计划时刻，强制补跑一次（catchUp 已能覆盖大多数场景）
-    catchUp: true,              // 错过计划时刻是否在窗口内补跑（**强烈建议保持开启**）
-    catchUpHours: 12,           // 补跑窗口（小时）。超过这个时长就不再补跑，避免深夜任务被白天无意义地补
-    maxRunsPerDay: 2,           // 每个账号每天最多自动执行次数
-    skipWeekends: false,
-    staggerSeconds: 90,         // 多账号之间的错峰启动间隔（秒）
-  },
   browser: {
     kind: 'msedge',             // msedge | chrome | chromium
     headless: true,             // 无窗口运行（推荐）
@@ -45,9 +33,24 @@ export const DEFAULT_APPLICATION = {
     enabled: true,
     autoFillToCap: true,        // 自动刷到积分不再增长为止
     maxSearches: 40,            // 安全上限
-    minDelayMs: 2500,
-    maxDelayMs: 7000,
+    /*
+     * 搜索间隔：8~15 秒。
+     *
+     * 原来的 2.5~7 秒跑得太密：日志里常见「搜了 24 次只计入 54 分」，
+     * 而隔几小时再搜一次立刻到账 —— 说明密集搜索会被限速，白搜还把
+     * 单轮时间拖长。放慢到真人节奏后，同样的额度能一次拿满，反而更快结束。
+     */
+    minDelayMs: 8000,
+    maxDelayMs: 15000,
     stopAfterNoGain: 3,         // 连续 N 次不增长即判定刷满
+    /*
+     * 以「积分明细」的差额为依据的补搜：
+     *   跑完还差几分（常见于入账延迟）→ 等一下 → 差额还在就再补一轮。
+     * 这比「积分不涨就停」可靠：明细是微软自己算的「今天已得 / 上限」。
+     */
+    refillRounds: 2,            // 一天内最多补搜几轮（含第一轮）
+    refillSettleMs: 40000,      // 发现差额后等多久再补（给延迟入账留时间）
+    settleMs: 45000,            // 收尾复核：差着时等多久再读一次明细
     verifyPoints: true,
     readNews: true,
     querySource: 'mixed',       // mixed | news | custom
@@ -66,6 +69,21 @@ export const DEFAULT_APPLICATION = {
   },
   server: { host: '127.0.0.1', port: 8787, openOnStart: true },
   tray: { enabled: true, autostart: true, minimizeToTray: true },
+  /*
+   * 自动补跑：不依赖固定时刻，只要软件在跑、有网、某账号今天没做完，
+   * 就继续把它做完（能自动做的部分）。这是唯一的自动执行路径。
+   */
+  autopilot: {
+    enabled: true,            // 总开关
+    quiet: true,              // 静默：启动时不自动打开控制台页面
+    checkMinutes: 15,         // 巡检间隔：多久看一次「有没有没做完的账号」
+    retryMinutes: 40,         // 同一账号两次尝试之间至少隔多久（给微软侧入账留时间）
+    verifyMinutes: 15,        // 「标为完成但搜索未核验」的账号，复核间隔（比整轮补跑短）
+    maxAttemptsPerDay: 3,     // 每账号每天最多自动尝试次数，防止无限重跑
+    requireNetwork: true,     // 开跑前先探一次网，没网就等下次
+    notify: true,             // 结束时弹系统通知
+    notifyOnComplete: true,   // 全部完成也提醒一次（只提醒一次/天）
+  },
   advanced: {
     logRetentionDays: 14,
     keepBrowserOpen: false,
@@ -116,7 +134,8 @@ export function normalizeAccount(a) {
     overrides: {
       search: { ...DEFAULT_ACCOUNT_OVERRIDES.search, ...(a.overrides?.search || {}) },
       tasks: { ...DEFAULT_ACCOUNT_OVERRIDES.tasks, ...(a.overrides?.tasks || {}) },
-      browser: { ...DEFAULT_ACCOUNT_OVERRIDES.browser, ...(a.overrides?.browser || {}) },
+      // 缺省项继承全局 browser，不能在这里用写死的 msedge 兜底
+      browser: { ...(a.overrides?.browser || {}) },
     },
   };
 }
@@ -125,6 +144,15 @@ export function normalizeAccount(a) {
 
 export function defaultSettings() {
   return { application: structuredClone(DEFAULT_APPLICATION), accounts: [] };
+}
+
+/** 只保留当前版本认识的全局设置项；旧版 settings.json 里的 schedule 等字段直接丢弃 */
+export function normalizeApplication(source) {
+  const app = deepMerge(DEFAULT_APPLICATION, source || {});
+  for (const key of Object.keys(app)) {
+    if (!(key in DEFAULT_APPLICATION)) delete app[key];
+  }
+  return app;
 }
 
 /**
@@ -136,7 +164,7 @@ export function loadSettings() {
     if (fs.existsSync(SETTINGS_FILE)) {
       const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
       return {
-        application: deepMerge(DEFAULT_APPLICATION, raw.application || {}),
+        application: normalizeApplication(raw.application),
         accounts: (Array.isArray(raw.accounts) ? raw.accounts : []).map(normalizeAccount),
       };
     }
@@ -148,7 +176,7 @@ export function loadSettings() {
   if (fs.existsSync(LEGACY_CONFIG_FILE)) {
     try {
       const legacy = JSON.parse(fs.readFileSync(LEGACY_CONFIG_FILE, 'utf8'));
-      migrated.application = deepMerge(DEFAULT_APPLICATION, legacy);
+      migrated.application = normalizeApplication(legacy);
       console.log('[config] 检测到旧版 config.json，已迁移为全局设置。');
     } catch { /* 忽略损坏的旧配置 */ }
   }
@@ -178,7 +206,7 @@ export function loadSettings() {
 
 export function saveSettings(settings) {
   const clean = {
-    application: deepMerge(DEFAULT_APPLICATION, settings.application || {}),
+    application: normalizeApplication(settings.application),
     accounts: (settings.accounts || []).map(normalizeAccount),
   };
   ensureDirs();
@@ -272,7 +300,19 @@ export function saveAccountOverrides(accountId, patch) {
 /** 全局默认设置的读写 */
 export function saveApplication(patch) {
   const settings = loadSettings();
-  settings.application = deepMerge(settings.application, patch);
+  const prevBrowser = deepMerge(DEFAULT_APPLICATION.browser, settings.application.browser || {});
+  settings.application = normalizeApplication(deepMerge(settings.application, patch));
+  if (patch && patch.browser) {
+    // 账号级 browser 与旧全局一致 = 跟随全局的账号，随全局一起改；单独改过的账号保留
+    const keys = ['kind', 'headless', 'executablePath'];
+    const same = (a, b) => keys.every((k) => (a[k] ?? '') === (b[k] ?? ''));
+    for (const acc of settings.accounts) {
+      const ov = acc.overrides && acc.overrides.browser;
+      if (ov && keys.some((k) => k in ov) && same(ov, prevBrowser)) {
+        acc.overrides.browser = { ...settings.application.browser };
+      }
+    }
+  }
   saveSettings(settings);
   return settings.application;
 }
@@ -292,7 +332,6 @@ export function resolveAccountConfig(accountId) {
   return {
     account: acc,
     application: app,
-    schedule: { ...app.schedule },
     browser: deepMerge(app.browser, ov.browser || {}),
     search: deepMerge(app.search, ov.search || {}),
     tasks: deepMerge(app.tasks, ov.tasks || {}),
@@ -321,7 +360,7 @@ export function loadConfig(accountId = null) {
 /** 兼容旧调用：保存全局应用设置 */
 export function saveConfig(cfg) {
   const patch = {};
-  for (const k of ['schedule', 'browser', 'search', 'tasks', 'server', 'tray', 'advanced']) {
+  for (const k of ['browser', 'search', 'tasks', 'server', 'tray', 'advanced', 'autopilot']) {
     if (cfg && cfg[k]) patch[k] = cfg[k];
   }
   return saveApplication(patch);

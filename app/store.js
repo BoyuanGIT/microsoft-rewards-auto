@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import { accountStateFile, ensureDirs } from './paths.js';
 import { getCurrentAccountId, getAccounts } from './config.js';
+import { writeJsonAtomic } from './atomic.js';
 
 const DEFAULT_STATE = {
   version: 1,
@@ -18,9 +19,19 @@ const DEFAULT_STATE = {
   totalRuns: 0,
   totalPointsEarned: 0,
   history: [],            // 运行记录数组
+  snapshot: null,         // 「刷新账户」抓到的实时快照（积分/打卡进度/任务列表）
 };
 
 const cache = new Map();
+/**
+ * 上一次真正落盘的文本。
+ *
+ * 为什么记这个：state.json 有 100~180 KB，而一次执行里「记一项任务完成」
+ * 「记一个阶段」会各写一次，一轮下来几十次全量重写。其中确实有一部分是
+ * 内容完全相同的重复写入（比如同一阶段被连续标两次），比对字符串就能跳掉，
+ * 少一次「写到一半被打断」的机会。带时间戳的写入仍然会落盘 —— 那是应该写的。
+ */
+const lastWritten = new Map();
 
 /** 解析账号 id：优先传入，其次当前上下文，最后取第一个账号 */
 export function resolveAccountId(accountId) {
@@ -61,7 +72,10 @@ export function saveState(accountIdOrPatch, maybePatch) {
   if (patch) Object.assign(s, patch);
   try {
     ensureDirs(id);
-    fs.writeFileSync(accountStateFile(id), JSON.stringify(s, null, 2), 'utf8');
+    const text = JSON.stringify(s, null, 2);
+    if (lastWritten.get(id) === text) return s;      // 内容没变，不必落盘
+    // 原子写：临时文件 + fsync + rename，掉电/被杀不会留下半截 JSON
+    if (writeJsonAtomic(accountStateFile(id), text)) lastWritten.set(id, text);
   } catch { /* 忽略 */ }
   return s;
 }
@@ -97,4 +111,5 @@ export function addHistory(accountId, entry) {
 /** 供外部（如账号删除后）清理缓存 */
 export function dropStateCache(accountId) {
   cache.delete(accountId);
+  lastWritten.delete(accountId);
 }

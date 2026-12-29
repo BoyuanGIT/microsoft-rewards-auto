@@ -14,6 +14,16 @@ import { safeGoto, waitForContent } from './net.js';
 const DASHBOARD = 'https://rewards.bing.com/dashboard';
 const EARN = 'https://rewards.bing.com/earn';
 
+/**
+ * 当前页面是否停在 Rewards 仪表盘上（用于 decide 能否复用已加载的页面）。
+ *
+ * 为什么不只看 host：/earn 与 /dashboard 同在 rewards.bing.com 上，
+ * 但 DOM 完全不同 —— 在 /earn 上读仪表盘元素只会读到 null。
+ */
+function isDashboardUrl(url) {
+  return /^https:\/\/rewards\.bing\.com\/dashboard(?:[/?#]|$)/.test(url || '');
+}
+
 function toNumSafe(v) {
   const n = Number(String(v ?? '').replace(/[^\d.-]/g, ''));
   return Number.isFinite(n) ? n : null;
@@ -106,6 +116,9 @@ export function evaluateSessionMatch(v) {
     if (a && b && !b.includes(a)) {
       return { mismatch: true, reason: `昵称不一致（页头「${headerName}」vs 账号「${dashName}」）` };
     }
+    // 两边都读到了昵称且匹配，就以昵称为准；不要再拿积分兜底，
+    // 否则同一账号两边的积分同步有延迟时会被误判成“另一个账号”。
+    if (a && b) return { mismatch: false, reason: '' };
   }
 
   // 2) 积分对比兜底
@@ -114,6 +127,59 @@ export function evaluateSessionMatch(v) {
   }
 
   return { mismatch: false, reason: '' };
+}
+
+/**
+ * 真正打开必应首页，核对页头登录的账号是不是 Rewards 这边的本账号。
+ * Rewards 页面本身正常不代表必应首页的会话正确；两边分别在浏览器里打开核对。
+ * 对不上或读不到身份信息时，调用方必须停止搜索，不能拿错误会话去搜。
+ */
+export async function verifyBingSession(page, { rewardsSignedIn = true, rewardsName, rewardsPoints } = {}) {
+  let dashName = rewardsName === undefined ? null : rewardsName;
+  if (!rewardsSignedIn) {
+    return {
+      status: 'signed-out', mismatch: false, confidence: 'none', reason: 'Rewards 未登录',
+      dashName, dashPoints: rewardsPoints ?? null, bingName: null, bingPoints: null,
+      at: new Date().toISOString(),
+    };
+  }
+  try {
+    if (rewardsName === undefined) dashName = await dashboardAccountName(page).catch(() => null);
+    await safeGoto(page, 'https://cn.bing.com/', { timeout: 45000 });
+    await page.waitForTimeout(2500);
+    let host = '';
+    try { host = new URL(page.url()).hostname.toLowerCase(); } catch {}
+    if (!['cn.bing.com', 'www.bing.com', 'bing.com'].includes(host)) {
+      return {
+        status: 'unknown', mismatch: false, confidence: 'none', reason: '没能打开必应首页',
+        dashName, dashPoints: rewardsPoints ?? null, bingName: null, bingPoints: null,
+        at: new Date().toISOString(),
+      };
+    }
+    const bingName = await bingHeaderIdentity(page).catch(() => null);
+    const bingPts = await bingPoints(page).catch(() => null);
+    const m = evaluateSessionMatch({
+      headerName: bingName, headerPoints: bingPts, dashName, dashPoints: rewardsPoints ?? null,
+    });
+    const base = {
+      mismatch: !!m.mismatch, dashName, dashPoints: rewardsPoints ?? null, bingName, bingPoints: bingPts,
+      at: new Date().toISOString(),
+    };
+    if (m.mismatch) return { ...base, status: 'mismatch', confidence: 'name', reason: m.reason };
+    if (bingName && dashName) {
+      return { ...base, status: 'ok', confidence: 'name', reason: '必应页头与 Rewards 账号昵称一致' };
+    }
+    if (bingPts != null && rewardsPoints != null) {
+      return { ...base, status: 'ok', confidence: 'points', reason: '昵称未读到，按积分接近判定一致' };
+    }
+    return { ...base, status: 'unknown', confidence: 'none', reason: '未能读取必应页头和 Rewards 的账号昵称或积分' };
+  } catch (e) {
+    return {
+      status: 'unknown', mismatch: false, confidence: 'none', reason: '核验失败：' + (e?.message || e),
+      dashName, dashPoints: rewardsPoints ?? null, bingName: null, bingPoints: null,
+      at: new Date().toISOString(),
+    };
+  }
 }
 
 /**
@@ -183,16 +249,84 @@ export async function bingPoints(page) {
 }
 
 /**
+ * 当前页面是不是「登录墙」（未登录被重定向到登录页）。
+ *
+ * 用途：未登录时 Rewards 会跳到 login.live.com，那里既没有 #streaks 也没有 #dailyset，
+ * 后面的等待逻辑会一直等到超时；先识别出来就能立刻给出「请先登录」，而不是让用户干等。
+ */
+export async function isLoginWall(page) {
+  let url = '';
+  try { url = page.url() || ''; } catch { /* 忽略 */ }
+  if (/login\.live\.com|login\.microsoftonline\.com|login\.microsoft\.com|\/login\b/i.test(url)) return true;
+  try {
+    return await page.evaluate(() => {
+      if (document.querySelector('#i0116, #loginHeader, #tilesHolder, input[type="email"]')) return true;
+      const body = document.body ? document.body.innerText || '' : '';
+      return /登录以赚取奖励|Sign in to earn|使用 Microsoft 帐户登录/.test(body);
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 抓取 Rewards 仪表盘全量信息
+ *
+ * @param {import('playwright-core').Page} page
+ * @param {{reuse?:boolean}} [opts]
+ *   reuse=true：页面**已经停在仪表盘上**（典型场景：checkNetwork 刚打开它），
+ *   直接读现有 DOM，不再整页刷新一遍。
+ *   实测重复 goto 同一个地址要多花 3~5 秒，而且 React 会重新渲染、
+ *   后面两个 waitForFunction 又得从头等一遍 —— 一次执行里这样白等 4 次。
+ *   只有「页面确定已在仪表盘」时才可传 true；不确定就保持默认。
  * @returns {Promise<object>}
  */
-export async function inspect(page) {
-  await safeGoto(page, DASHBOARD, { timeout: 60000 });
+export async function inspect(page, opts = {}) {
+  /*
+   * reuse 只在「页面确实停在仪表盘」时才成立。这里再核对一次实际 URL：
+   * 调用方以为页面在仪表盘、实际却停在 /earn 或站外时，直接读 DOM 会把
+   * 仪表盘上的元素全读成 null，然后 30 秒 + 12 秒两个 waitForFunction
+   * 依次等满 —— 比老老实实导航一次还慢得多。宁可在这里多花一次判断。
+   */
+  const reuseOk = opts.reuse === true && isDashboardUrl(page.url());
+  if (!reuseOk) await safeGoto(page, DASHBOARD, { timeout: 60000 });
+  /*
+   * 落在登录页就直接返回「未登录」。
+   * 否则下面两个 waitForFunction 会等满 30 秒 + 12 秒，再睡 2.5 秒，加上导航时间，
+   * 一个未登录账号要耗掉 100 秒左右（实测 acc-5 就是 20:29:50 → 20:31:30），
+   * 批量执行时这些时间全是白等。
+   */
+  if (await isLoginWall(page)) {
+    return {
+      url: '',
+      signedIn: false,
+      points: null,
+      rawPoints: null,
+      claimable: null,
+      level: null,
+      streakCards: [],
+      tasks: [],
+      dailyTasks: [],
+      offers: [],
+      claimCta: [],
+      loginWall: true,
+      fetchedAt: new Date().toISOString(),
+    };
+  }
   // 新版是 React 流式渲染，需要等卡片挂载完成
   await page.waitForFunction(
     () => !!document.querySelector('#streaks') || !!document.querySelector('#dailyset'),
     { timeout: 30000 },
   ).catch(() => {});
+  /*
+   * #streaks 的卡片是流式渲染的：容器先出现，卡片文字后填。
+   * 只等容器会出现「读到了区块但内容为空」的情况（额度显示暂无数据就是这个原因），
+   * 所以这里再等到「至少一张卡有文字或进度条」为止。
+   */
+  await page.waitForFunction(() => {
+    const btns = [...document.querySelectorAll('#streaks button')];
+    return btns.some((b) => (b.textContent || '').trim().length > 0 || b.querySelector('[role="progressbar"]'));
+  }, { timeout: 12000 }).catch(() => {});
   await page.waitForTimeout(2500);
 
   const data = await page.evaluate(() => {
@@ -247,19 +381,41 @@ export async function inspect(page) {
     if (claimCard) claimable = txt(claimCard);
 
     // ---- 连续打卡 / 额度 ----
-    const streakCards = [...document.querySelectorAll('#streaks button')].map((b) => {
-      const bar = b.querySelector('[role="progressbar"]');
-      const spans = [...b.querySelectorAll('span')].map(txt).filter(Boolean);
-      const progressText = spans.find((s) => /\d+\s*\/\s*\d+/.test(s)) || null;
-      return {
-        title: txt(b.querySelector('p')),
-        progressText,
-        now: bar?.getAttribute('aria-valuenow') ?? null,
-        max: bar?.getAttribute('aria-valuemax') ?? null,
-        points: num(spans.find((s) => /^\d+$/.test(s))),
-        fullText: txt(b),
-      };
-    });
+    // 注意：#streaks 里的 button 还包含轮播的左右箭头（内部只有一个 svg，无文字、无进度条），
+    // 必须过滤掉，否则会多出几项空标题的假卡片。判据取「有文字 OR 有进度条」，避免误伤
+    // 尚未渲染出文字的真空卡。
+    const streakCards = [...document.querySelectorAll('#streaks button')]
+      .filter((b) => (b.textContent || '').trim().length > 0 || b.querySelector('[role="progressbar"]'))
+      .map((b) => {
+        const bar = b.querySelector('[role="progressbar"]');
+        const spans = [...b.querySelectorAll('span')].map(txt).filter(Boolean);
+        const progressText = spans.find((s) => /\d+\s*\/\s*\d+/.test(s)) || null;
+
+        /*
+         * 标题回退：新版有些卡片标题不在 <p> 里（或 <p> 为空，被 React Aria 的
+         * 隐藏测量层吞掉），直接取 <p> 会得到空字符串，界面上就成了无名卡片。
+         * 依次回退到「第一个不含数字的 span」→「整卡文本的第一段」。
+         */
+        const streakTitle = (() => {
+          const own = txt(b.querySelector('p'));
+          if (own) return own;
+          const spanTitle = spans.find((s) => !/\d/.test(s) && s.length >= 2);
+          if (spanTitle) return spanTitle;
+          const whole = textOf(b);
+          const first = whole.split(/\s{2,}|\n/).map((s) => s.trim())
+            .find((s) => s && !/^\d+$/.test(s));
+          return first ? first.slice(0, 40) : null;
+        })();
+
+        return {
+          title: streakTitle,
+          progressText,
+          now: bar?.getAttribute('aria-valuenow') ?? null,
+          max: bar?.getAttribute('aria-valuemax') ?? null,
+          points: num(spans.find((s) => /^\d+$/.test(s))),
+          fullText: txt(b) || textOf(b),
+        };
+      });
 
     function num(v) {
       const n = Number(String(v ?? '').replace(/[^\d.-]/g, ''));
@@ -445,6 +601,203 @@ export function analyzeQuota(info) {
   return result;
 }
 
+/**
+ * 读取「积分明细」弹层里**今天的活动**明细（积分赚取页右上角的「积分明细」按钮）。
+ *
+ * 为什么这是最好的数据源：面板上直接写着
+ *     今天的活动      积分
+ *     必应搜索        45/60
+ *     优惠           1,135
+ * 也就是「今天靠搜索已经拿到 45 分，今日上限 60 分」——还剩几次一算就知道。
+ * 对比之前「拿积分差反推」的做法：不用等入账、不用比基准、不受页头串账号影响、
+ * 也不存在「连续 3 次不涨就判定刷满」的误判。
+ *
+ * @param {import('playwright-core').Page} page
+ * @param {{reuse?:boolean}} [opts] reuse=true 表示当前已在 /earn 页，不重新导航
+ * @returns {Promise<{ok:boolean, searchEarned:number|null, searchCap:number|null,
+ *   todayTotal:number|null, text:string, reason?:string}>}
+ */
+export async function readPointsDetail(page, opts = {}) {
+  const out = { ok: false, searchEarned: null, searchCap: null, todayTotal: null, text: '' };
+  try {
+    if (!opts.reuse) {
+      await safeGoto(page, EARN, { timeout: 60000 });
+      await page.waitForTimeout(1500);
+    }
+
+    const btn = page.locator('button:has-text("积分明细"), a:has-text("积分明细")').first();
+    // 页面是流式渲染，按钮出现的时间不固定（实测有的账号 6 秒后才挂上）
+    await btn.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+
+    const readGrid = () => page.evaluate(() => {
+      const all = [...document.querySelectorAll('*')];
+      // 「今天的活动」这个标题往上两层就是整块表格
+      const head = all.find((e) => /^今天的活动$/.test((e.textContent || '').trim()));
+      const grid = head?.parentElement?.parentElement || null;
+      const text = (grid?.innerText || '').replace(/\s+/g, ' ').trim();
+      const body = document.body.innerText || '';
+      const total = (body.match(/今日积分\s*([\d,]+)/) || [])[1] || null;
+      return { text, total, hasRow: /必应搜索/.test(text) };
+    });
+
+    /* 面板点开才挂载；已经开着就不要再点（再点会关掉）。最多试两次。 */
+    let data = await readGrid();
+    for (let attempt = 0; attempt < 2 && !/必应搜索\s*[\d,]+\s*\/\s*[\d,]+/.test(data.text); attempt++) {
+      if (await btn.count().catch(() => 0)) {
+        await btn.click({ timeout: 8000 }).catch(() => {});
+      }
+      /*
+       * 点开之后等「必应搜索 x/y」这一行真的出现，而不是固定睡 2.6 秒。
+       * 面板通常 0.3~0.8 秒就挂好了，固定睡等于每次都白等两秒多；
+       * 反过来如果渲染慢，等到 4 秒再放弃也比瞎睡准。
+       */
+      await page.waitForFunction(() => {
+        const all = [...document.querySelectorAll('*')];
+        const head = all.find((e) => /^今天的活动$/.test((e.textContent || '').trim()));
+        const grid = head?.parentElement?.parentElement;
+        return /必应搜索\s*[\d,]+\s*\/\s*[\d,]+/.test((grid?.innerText || '').replace(/\s+/g, ' '));
+      }, { timeout: 4000 }).catch(() => {});
+      data = await readGrid();
+    }
+
+    out.text = data.text || '';
+    out.todayTotal = data.total ? Number(String(data.total).replace(/[^\d]/g, '')) : null;
+
+    const m = out.text.match(/必应搜索\s*([\d,]+)\s*\/\s*([\d,]+)/);
+    if (m) {
+      out.searchEarned = Number(m[1].replace(/[^\d]/g, ''));
+      out.searchCap = Number(m[2].replace(/[^\d]/g, ''));
+      out.ok = true;
+    } else {
+      out.reason = data.hasRow ? '面板里有「必应搜索」但没读到 x/y' : '面板未展开或没有「今天的活动」区块';
+    }
+
+    // 关掉面板，避免影响后续点击
+    if (out.ok) await page.keyboard.press('Escape').catch(() => {});
+    return out;
+  } catch (err) {
+    out.reason = err.message;
+    return out;
+  }
+}
+
+/**
+ * 连签卡片的标题是稳定的，用它当锚点从整段文本里切分
+ * （/earn 的卡片没有固定 id，但有固定的中文标题）
+ */const EARN_STREAK_TITLES = ['必应搜索连续打卡', '每日连续打卡活动', '必应应用连续打卡', 'Edge 浏览连续打卡'];
+
+/**
+ * 从「连续打卡任务」区块文本里解析 7 天连签进度。
+ *
+ * 为什么解析文本而不是读 DOM 属性：这几张卡片没有 progressbar，
+ * 7 天进度只以「已完成连续打卡 1 天，共 7 天」这种文案存在。
+ * @param {string} text 区块 textContent（空白已压缩）
+ */
+export function parseEarnStreaks(text) {
+  const src = String(text || '').replace(/\s+/g, ' ');
+  const out = [];
+  for (const title of EARN_STREAK_TITLES) {
+    const i = src.indexOf(title);
+    if (i < 0) continue;
+    // 只截到下一个标题之前，避免串到下一张卡
+    const nextIdx = EARN_STREAK_TITLES
+      .map((t) => src.indexOf(t, i + title.length))
+      .filter((n) => n > i)
+      .sort((a, b) => a - b)[0];
+    const seg = src.slice(i + title.length, nextIdx || i + title.length + 180);
+
+    const days = seg.match(/连续打卡\s*(\d+)\s*天，共\s*(\d+)\s*天/);
+    const daily = seg.match(/(搜索|活动|签到):\s*(\d+)\s*\/\s*(\d+)/);
+    const gain = seg.match(/赚取\s*(\d+)\s*积分/);
+    out.push({
+      title,
+      daysDone: days ? Number(days[1]) : null,
+      daysTotal: days ? Number(days[2]) : null,
+      dailyDone: daily ? Number(daily[2]) : null,
+      dailyTotal: daily ? Number(daily[3]) : null,
+      dailyLabel: daily ? daily[1] : null,
+      gain: gain ? Number(gain[1]) : null,
+      notActivated: /如何激活|激活连续打卡/.test(seg),
+    });
+  }
+  return out;
+}
+
+/**
+ * 打开 /earn 一次，并等到页面骨架渲染出来。
+ *
+ * 刷新账户、一轮执行收尾都要把这一页上的四块东西读一遍：
+ * 连签（readEarnStreaks）、日常任务（fetchDailyTasks）、拼图（fetchQuests）、
+ * 积分明细（readPointsDetail）。这四个函数各自都会 `safeGoto(EARN)` ——
+ * 也就是**同一个地址整页加载四次**，每次 5~10 秒，光导航就十几二十秒。
+ *
+ * 现在改成：这里加载一次，之后四个函数都传 `{ reuse: true }` 跳过导航。
+ * 它们是纯读 DOM 的，页面不换就不需要重新加载。
+ */
+export async function openEarn(page, opts = {}) {
+  const timeout = Math.max(10000, Number(opts.timeout || 45000));
+  await safeGoto(page, EARN, { timeout });
+  /*
+   * 页面是 React 流式渲染：先出来的是空壳。等任一区块出现即可，
+   * 具体内容由各读取函数自己确认（日常任务/拼图本来就有「读不到就再等」的循环）。
+   */
+  await page.waitForFunction(() => {
+    const body = document.body ? document.body.innerText || '' : '';
+    return !!document.querySelector('#moreactivities')
+      || !!document.querySelector('#quests')
+      || /日常任务/.test(body);
+  }, { timeout: 15000 }).catch(() => {});
+}
+
+/**
+ * 读取 /earn 页「连续打卡任务」区块：印章进度 + 各卡 7 天连签进度。
+ * 只用于「刷新账户」（dashboard 上没有这些信息），不进入每日执行流程。
+ * @param {object} [opts] { reuse: true } 表示页面已经在 /earn 上，跳过导航
+ * @returns {Promise<{stamps: {now:number,max:number}|null, items: Array}>}
+ */
+export async function readEarnStreaks(page, opts = {}) {
+  if (opts.reuse) {
+    /*
+     * 复用已经打开的 /earn：不再整页加载（那是 5~10 秒），改为等「印章进度条」
+     * 这个真正的锚点出现。比固定睡 4 秒更快，也更准 —— 页面渲染慢时会等，
+     * 渲染快时立刻读。
+     */
+    await page.waitForFunction(
+      () => document.querySelector('[role="progressbar"][aria-label="收集的印章"]')
+        || /必应搜索连续打卡|每日连续打卡活动/.test(document.body.innerText || ''),
+      { timeout: 8000 },
+    ).catch(() => {});
+  } else {
+    await safeGoto(page, EARN, { timeout: 60000 });
+    await page.waitForTimeout(4000);
+  }
+
+  const raw = await page.evaluate(() => {
+    const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+    const stampBar = document.querySelector('[role="progressbar"][aria-label="收集的印章"]');
+
+    // 以印章进度条为锚点向上找到同时包含连签卡片的容器，缩小文本范围
+    let scope = stampBar;
+    for (let i = 0; i < 10 && scope?.parentElement; i++) {
+      scope = scope.parentElement;
+      if (/必应搜索连续打卡|每日连续打卡活动|必应应用连续打卡|Edge 浏览连续打卡/.test(scope.textContent || '')) break;
+    }
+
+    return {
+      stamps: stampBar ? {
+        now: Number(stampBar.getAttribute('aria-valuenow')),
+        max: Number(stampBar.getAttribute('aria-valuemax')),
+      } : null,
+      text: clean((scope || document.body).textContent).slice(0, 4000),
+    };
+  });
+
+  return {
+    stamps: raw.stamps && Number.isFinite(raw.stamps.max) ? raw.stamps : null,
+    items: parseEarnStreaks(raw.text),
+  };
+}
+
 /** 打开积分赚取页，触发任务列表刷新，并返回未完成的搜索类任务 */
 export async function fetchEarnTasks(page) {
   await safeGoto(page, EARN, { timeout: 60000 });
@@ -494,8 +847,8 @@ const TEXT_HELPER = `
  *   「探索九月流行的时尚… +50  2/4 个任务」 → /earn/quest/<offerId>
  * 且带每日解锁门（完成一格后需等 24 小时才能推进下一格）。
  */
-export async function fetchQuests(page) {
-  await safeGoto(page, EARN, { timeout: 60000 });
+export async function fetchQuests(page, opts = {}) {
+  if (!opts.reuse) await safeGoto(page, EARN, { timeout: 60000 });
 
   /*
    * 采集拼图。
@@ -584,8 +937,8 @@ export async function fetchQuests(page) {
  *   action  交互类（拼图 imagepuzzle、Edge 欢迎页等）—— 点击打开即计分
  *   referral 邀请好友 —— 不可自动完成，跳过
  */
-export async function fetchDailyTasks(page) {
-  await safeGoto(page, EARN, { timeout: 60000 });
+export async function fetchDailyTasks(page, opts = {}) {
+  if (!opts.reuse) await safeGoto(page, EARN, { timeout: 60000 });
 
   /*
    * 采集「日常任务」区块。
@@ -650,6 +1003,20 @@ export async function fetchDailyTasks(page) {
       else if (/spotlight\\/imagepuzzle/i.test(href)) kind = 'puzzle';
       else if (/microsoftedgewelcome|microsoft\\.com\\/edge/i.test(href)) kind = 'edge';
 
+      /*
+       * 「使用搜索栏赚取 100 积分」这类多天卡的文案是
+       *   「第 2 天完成！继续使用搜索栏 1 天即可赚取 100 积分。」
+       * 它**不写「已完成」**。注意：「第 N 天完成」只说明前面 N 天已经记上了，
+       * **当天这件事仍然要自己做一次才算数**（每天点一遍，点满 3 天才拿 100 分）。
+       * 所以绝对不能凭「第 N 天完成」判为已完成 —— 那样当天不会再给按钮，
+       * 用户就会白白漏掉一天，最后拿不到这 100 分。
+       * 只有两种情形才判完成：卡上真的写了「已完成」，或者天数已经走满（N/N）。
+       */
+      const dayDone = cardText.match(/第\\s*(\\d+)\\s*天完成/);
+      const dayLeft = cardText.match(/继续[^0-9]{0,8}(\\d+)\\s*天/);
+      const dayTotal = dayDone ? Number(dayDone[1]) + (dayLeft ? Number(dayLeft[1]) : 0) : 0;
+      const dayFull = !!(dayDone && dayTotal > 0 && Number(dayDone[1]) >= dayTotal && !dayLeft);
+
       tasks.push({
         origin: 'daily',
         href,
@@ -657,7 +1024,9 @@ export async function fetchDailyTasks(page) {
         text: cardText.slice(0, 180),
         points: (() => { const m = cardText.match(/\\+\\s*([\\d,]+)/); return m ? Number(m[1].replace(/,/g, '')) : null; })(),
         // 「已完成」只在本卡范围内查找，避免被邻居污染
-        done: /已完成/.test(cardText),
+        done: /已完成/.test(cardText) || dayFull,
+        // 注意：这里是拼给 new Function 的源码字符串，别用模板字符串，会被外层插值
+        progress: dayDone ? (dayDone[1] + '/' + dayTotal + ' 天') : null,
         cardText: cardText.slice(0, 120),
         kind,
       });
@@ -776,6 +1145,133 @@ export async function inspectQuest(page, questUrl) {
       bodyStart: body.slice(0, 260),
     };
   `));
+}
+
+/**
+ * 读取仪表盘「每日活动」区块（#dailyset）的逐项完成状态。
+ *
+ * 为什么需要单独一个函数，而不是复用 fetchDailyTasks()：
+ *   1. 每日活动**只存在于仪表盘**，/earn 的 #moreactivities 里没有它们。
+ *      拿后者去复核这 3 项，永远 3/3 全部 NOT FOUND —— 于是「剩余」永远是 0，
+ *      看起来全好了，实际上是不是真完成根本没人验证过。
+ *   2. 点击卡片后必须**回读**才知道有没有真的生效。原实现点完直接返回成功
+ *      （click 异常被 catch 吞掉、等不到新标签页也当成功），点空了照样报
+ *      「已完成」，用户看到任务还在只能自己再手点一遍。
+ *
+ * @param {import('playwright-core').Page} page
+ * @param {{reload?: boolean}} [opts] reload=false 表示假定当前已在仪表盘，省一次导航
+ * @returns {Promise<{found:boolean, items:Array, counter:string|null, doneCount:number, total:number}>}
+ */
+export async function readDailyset(page, opts = {}) {
+  if (opts.reload !== false) {
+    await safeGoto(page, DASHBOARD, { timeout: 60000 }).catch(() => {});
+  }
+
+  const read = () => page.evaluate(new Function(`
+    ${TEXT_HELPER}
+    const box = document.querySelector('#dailyset');
+    if (!box) return { found: false, items: [], counter: null, doneCount: 0, total: 0 };
+
+    const head = txt(box);
+    // 计数形如「活动: 3/3」，个别版式只写「3/3」
+    const cm = head.match(/活动\\s*[：:]?\\s*(\\d+)\\s*\\/\\s*(\\d+)/)
+      || head.match(/(\\d+)\\s*\\/\\s*(\\d+)/);
+
+    const seen = new Set();
+    const items = [];
+    for (const a of box.querySelectorAll('a[href]')) {
+      const href = a.href || '';
+      if (!href) continue;
+
+      // 卡片边界：逐级上溯直到出现「别的」任务链接为止（与 fetchDailyTasks 一致，
+      // 否则相邻卡片的「已完成」会污染本卡判断）
+      let card = a;
+      for (let i = 0; i < 8 && card.parentElement; i++) {
+        const up = card.parentElement;
+        if ([...up.querySelectorAll('a[href]')].filter((x) => x.href !== href).length > 0) break;
+        card = up;
+      }
+
+      const cardText = txt(card) || txt(a);
+      let title = txt(a.querySelector('p, span, h3, h4')) || cardText.slice(0, 40);
+      title = String(title).slice(0, 60);
+
+      const key = href + '||' + title;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      items.push({
+        title,
+        href,
+        done: /已完成/.test(cardText),
+        cardText: cardText.slice(0, 120),
+      });
+    }
+
+    const doneCount = items.filter((i) => i.done).length;
+    return {
+      found: true,
+      items,
+      // 区块内的「活动: X/Y」在新版仪表盘上可能被移出容器，兜底用已完成/总数
+      counter: cm ? cm[1] + '/' + cm[2] : (items.length ? doneCount + '/' + items.length : null),
+      doneCount,
+      total: items.length,
+    };
+  `));
+
+  // #dailyset 同样是流式渲染：容器先出现、卡片后填，读到「空壳」就再等再读
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const data = await read().catch(() => null);
+    if (data && data.found && (data.items.length > 0 || data.counter)) return data;
+    await page.waitForTimeout(1500);
+  }
+  return (await read().catch(() => null)) || {
+    found: false, items: [], counter: null, doneCount: 0, total: 0,
+  };
+}
+
+/**
+ * 判定某个每日活动任务在回读结果里是否真的完成了。
+ *
+ * 抽成纯函数是为了能单测 —— 这段逻辑一旦判错，就会把「没做成」报成「已完成」，
+ * 用户又得自己回去手点一遍（这正是原来的毛病）。
+ *
+ * @param {{found:boolean, items:Array, total:number, doneCount:number}} after readDailyset() 的结果
+ * @param {string} title 任务标题
+ * @param {{total:number, doneCount:number}|null} baseline 执行前基线
+ */
+export function judgeDailysetProgress(after, title, baseline) {
+  if (!after || !after.found) return { ok: false, note: '复核失败：仪表盘未读到每日活动区块' };
+
+  const norm = (s) => String(s || '').replace(/\s+/g, '');
+  const target = norm(title);
+  // 空标题无法核对：不判空就匹配，否则 `t.includes('')` 会命中第一张卡，把任意任务都判成已完成
+  if (!target) return { ok: false, note: '任务标题为空，无法核对完成状态' };
+
+  const items = after.items || [];
+  const same = items.find((i) => norm(i.title) === target)
+    || items.find((i) => {
+      const t = norm(i.title);
+      return t && (target.includes(t) || t.includes(target));
+    });
+
+  if (same && same.done) {
+    return { ok: true, note: '已确认完成（回读仪表盘：已完成）', verified: true };
+  }
+  if (!same) {
+    /*
+     * 卡片从区块里消失也可能是已完成（Rewards 完成后会重排列表）。
+     *
+     * 判据只认「卡片总数真的减少了」：
+     * 不能用「已完成数变多」兜底 —— 本次点了多项时，别的任务完成也会让这个数字变多，
+     * 于是「标题没匹配上/点空了」的项会被顺带判成成功，等于永久漏掉一次。
+     * 宁可判「未确认」让人补点（代价小），也不能误报完成（代价是这次白做）。
+     */
+    const shrunk = baseline && after.total < baseline.total;
+    if (shrunk) return { ok: true, note: '已确认完成（卡片已移出列表）', verified: true };
+    return { ok: false, note: '卡片已不在页面上，且列表数量没有减少' };
+  }
+  return { ok: false, note: '卡片仍存在且未标记「已完成」' };
 }
 
 export { DASHBOARD, EARN };

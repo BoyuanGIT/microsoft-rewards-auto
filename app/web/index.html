@@ -18,20 +18,26 @@
       </div>
     </div>
 
-    <div class="account-picker">
-      <label>当前账号</label>
-      <select id="accountSelect"></select>
-      <div class="account-meta" id="accountMeta">—</div>
+    <!-- 账号：点哪个账号，右侧就是哪个账号的总览 -->
+    <div class="side-group">
+      <div class="side-label">账号</div>
+      <div class="account-tabs" id="accountTabs"></div>
+      <!-- 账号区只有一个入口：管理页里同时承载「添加」与各项账号操作 -->
+      <div class="side-mini">
+        <button class="mini-btn" data-view="accounts" title="添加账号、登录、改名、停用或删除">管理账号</button>
+      </div>
     </div>
 
-    <nav>
-      <button class="nav-btn active" data-view="dashboard"><span>📊</span>总览</button>
-      <button class="nav-btn" data-view="accounts"><span>👥</span>账号管理</button>
-      <button class="nav-btn" data-view="settings"><span>⚙️</span>设置</button>
-      <button class="nav-btn" data-view="backup"><span>💾</span>备份与恢复</button>
-      <button class="nav-btn" data-view="history"><span>🗂️</span>历史记录</button>
-      <button class="nav-btn" data-view="logs"><span>📜</span>运行日志</button>
-    </nav>
+    <!-- 软件：设置与记录 -->
+    <div class="side-group side-group--bottom">
+      <div class="side-label">软件</div>
+      <nav>
+        <button class="nav-btn" data-view="settings"><span>⚙️</span>设置</button>
+        <button class="nav-btn" data-view="history"><span>🗂️</span>历史记录</button>
+        <button class="nav-btn" data-view="logs"><span>📜</span>运行日志</button>
+      </nav>
+    </div>
+
     <div class="sidebar-foot">
       <div class="dot" id="connDot"></div>
       <span id="connText">连接中…</span>
@@ -39,26 +45,28 @@
   </aside>
 
   <main class="main">
-    <!-- ============ 总览 ============ -->
+    <!-- ============ 账号总览（点左侧账号进入） ============ -->
     <section class="view active" id="view-dashboard">
       <header class="page-head">
-        <h1>总览 <span class="head-account" id="headAccount"></span></h1>
+        <h1>账号总览 <span class="head-account" id="headAccount"></span></h1>
         <div class="actions">
           <button class="btn primary" id="btnRun">本账号执行</button>
           <button class="btn" id="btnRunAll">全部账号执行</button>
-          <button class="btn" id="btnCheckNow" title="按计划检查：若有错过的执行时刻，立即为每个账号补跑">立即检查计划</button>
-          <button class="btn" id="btnCancel" hidden>停止</button>
+          <button class="btn" id="btnCheckNow" title="按本地记录判断：今天还没做完的账号立刻按顺序补跑（不受重试间隔、每日自动次数上限影响；已完成的跳过）">补跑未完成</button>
+          <button class="btn" id="btnCancel" hidden title="停止当前账号，并叫停整批（不会再自动跑下一个账号）">停止</button>
           <button class="btn" id="btnLogin">登录本账号</button>
-          <button class="btn ghost" id="btnRefresh">刷新账户</button>
+          <button class="btn ghost" id="btnRefresh" title="只读取并显示当前打卡进度与任务列表，不执行任何任务">刷新账户与任务</button>
+          <button class="btn ghost" id="btnOpenAccount" title="用当前账号自己的登录态打开 Rewards 页面（不是系统浏览器里那个账号）">用本账号打开页面</button>
         </div>
       </header>
-
-      <div class="dirty-hint" id="schedWarn" hidden></div>
 
       <div class="cards">
         <div class="card stat">
           <div class="stat-label">可用积分</div>
-          <div class="stat-value" id="stPoints">—</div>
+          <div class="stat-main">
+            <div class="stat-value" id="stPoints">—</div>
+            <span class="lvl" id="levelBadge" hidden>—</span>
+          </div>
           <div class="stat-hint" id="stLevel">—</div>
         </div>
         <div class="card stat">
@@ -67,7 +75,7 @@
           <div class="stat-hint" id="stTodayRuns">今日自动执行 0 次</div>
         </div>
         <div class="card stat">
-          <div class="stat-label">下次自动执行</div>
+          <div class="stat-label">自动补跑</div>
           <div class="stat-value small" id="stNext">—</div>
           <div class="stat-hint" id="stNextHint">—</div>
         </div>
@@ -78,33 +86,40 @@
         </div>
       </div>
 
+      <div class="card auto-card">
+        <div class="card-head">
+          <h2>后台自动完成</h2>
+          <label class="switch"><input type="checkbox" id="autoEnabled" /><span></span><em id="autoEnabledText">启用</em></label>
+        </div>
+        <div class="auto-summary" id="autoSummary">—</div>
+        <div class="auto-list" id="autoList"></div>
+          <div class="tip" style="margin-left:0">
+          没有固定的执行时刻。开启后软件在后台静默运行：只要检测到有网、且某个账号今天还没做完（<strong>只算能自动做的</strong>），
+          就自己接着做；已做完的账号当天不重跑，中途中断的从断点继续。全部结束、或有账号没做完/没登录时，弹一次系统通知。
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>账户与任务</h2>
+          <span class="card-hint" id="snapHint">尚未刷新</span>
+        </div>
+        <div id="snapBody"><div class="muted">点上方「刷新账户与任务」，从账号页读取当前打卡进度与任务列表。此操作只读取，不执行任何任务。</div></div>
+      </div>
+
       <div class="grid2">
         <div class="card">
-          <div class="card-head"><h2>执行状态</h2></div>
+          <div class="card-head"><h2>本次执行</h2></div>
           <div class="run-status" id="runStatus">
             <div class="badge idle" id="runBadge">空闲</div>
             <div class="run-detail" id="runDetail">尚未执行过，点击「本账号执行」开始。</div>
+            <div class="run-metrics" id="runMetrics"></div>
           </div>
         </div>
         <div class="card">
-          <div class="card-head"><h2>今日额度</h2></div>
-          <div id="quotaList" class="quota-list"><div class="muted">暂无数据，执行一次后显示。</div></div>
+          <div class="card-head"><h2>最近执行</h2><button class="btn ghost sm" id="btnGoHistory">查看全部</button></div>
+          <div id="recentList" class="list"><div class="muted">暂无记录</div></div>
         </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head"><h2>任务清单</h2><span class="card-hint" id="taskSummary"></span></div>
-        <div id="taskList" class="list"><div class="muted">执行一次后显示本次发现的任务与处理结果。</div></div>
-      </div>
-
-      <div class="card">
-        <div class="card-head"><h2>全部账号</h2><button class="btn ghost sm" id="btnGoAccounts">管理账号</button></div>
-        <div id="accountOverview" class="list"><div class="muted">暂无账号</div></div>
-      </div>
-
-      <div class="card">
-        <div class="card-head"><h2>最近执行</h2><button class="btn ghost sm" id="btnGoHistory">查看全部</button></div>
-        <div id="recentList" class="list"><div class="muted">暂无记录</div></div>
       </div>
     </section>
 
@@ -117,6 +132,13 @@
         </div>
       </header>
 
+      <!-- 添加行：点「+ 添加账号」展开，回车即添加（不再弹浏览器原生输入框） -->
+      <div class="card add-row" id="addRow" hidden>
+        <input type="text" id="addLabel" placeholder="新账号名称，例如：主号 / 小号A" maxlength="24" autocomplete="off" />
+        <button class="btn primary" id="btnAddConfirm">添加</button>
+        <button class="btn ghost" id="btnAddCancel">取消</button>
+      </div>
+
       <div class="card tip-card">
         <p><strong>每个账号使用完全独立的浏览器配置目录</strong>，登录态互不影响，运行历史与统计也各自独立。</p>
         <p>添加账号后，请点击该账号的「登录」按钮，在弹出的浏览器窗口中登录对应的 Microsoft 账号（只需一次）。</p>
@@ -125,7 +147,7 @@
       <div id="accountCards" class="account-cards"></div>
     </section>
 
-    <!-- ============ 设置 ============ -->
+    <!-- ============ 设置（含备份与恢复、存储清理） ============ -->
     <section class="view" id="view-settings">
       <header class="page-head">
         <h1>设置</h1>
@@ -145,47 +167,30 @@
       <div class="card tip-card" id="scopeTip"></div>
 
       <div class="card">
-        <div class="card-head"><h2>定时执行</h2><label class="switch"><input type="checkbox" id="sched_enabled" /><span></span>启用</label></div>
+        <div class="card-head"><h2>自动补跑（后台自动完成）</h2><label class="switch"><input type="checkbox" id="auto_enabled" /><span></span>启用</label></div>
+        <div class="tip" style="margin-left:0">全局设置。软件运行期间会按下面的间隔检查，有账号今天还没做完就自动补；不设固定执行时刻，账号之间始终串行执行。</div>
         <div class="form-row">
-          <label>调度模式</label>
-          <select id="sched_mode">
-            <option value="daily">每天固定时刻</option>
-            <option value="interval">每隔一段时间</option>
-          </select>
-          <div class="tip">定时计划为全局设置，对所有启用的账号生效（账号可单独关闭）。</div>
-        </div>
-        <div class="form-row" data-mode="daily">
-          <label>执行时刻</label>
-          <div class="inline-list" id="timesList"></div>
-          <button class="btn ghost sm" id="btnAddTime">+ 添加时刻</button>
-          <div class="tip">可添加多个时刻，例如 09:10 与 20:30。多账号会依次错峰执行。</div>
-        </div>
-        <div class="form-row" data-mode="interval">
-          <label>间隔（分钟）</label>
-          <input type="number" id="sched_interval" min="5" step="5" />
+          <label>检查间隔</label>
+          <input type="number" id="auto_check" min="5" max="240" />
+          <span class="unit">分钟</span>
+          <div class="tip">每隔这么久看一次「有没有账号今天还没做完」，有就开始补。</div>
         </div>
         <div class="form-row">
-          <label>每账号每天最多执行</label>
-          <input type="number" id="sched_max" min="1" max="24" />
+          <label>同一账号再试间隔</label>
+          <input type="number" id="auto_retry" min="5" max="240" />
+          <span class="unit">分钟</span>
+          <div class="tip">刚跑完的账号先等一会儿再补，避免微软侧还没入账就重复点击同一批卡片。</div>
+        </div>
+        <div class="form-row">
+          <label>每账号每天最多尝试</label>
+          <input type="number" id="auto_max" min="1" max="10" />
           <span class="unit">次</span>
-          <div class="tip">防止重复刷取。手动执行不计入此上限。</div>
-        </div>
-        <div class="form-row">
-          <label>账号间错峰间隔</label>
-          <input type="number" id="sched_stagger" min="20" max="1800" step="10" />
-          <span class="unit">秒</span>
-          <div class="tip">多个账号同时到点时，依次间隔这么久启动，避免同时打开多个浏览器。</div>
-        </div>
-        <div class="form-row">
-          <label>补跑窗口</label>
-          <input type="number" id="sched_catchupHours" min="1" max="24" />
-          <span class="unit">小时</span>
-          <div class="tip">错过计划时刻后，在这个时长内打开软件仍会自动补跑。例如计划 03:00、窗口 12 小时，则 15:00 前开机都会补跑；再晚就等第二天。</div>
+          <div class="tip">到上限后当天不再自动重试，避免那些「本来就做不完」的项目让它整天空转。</div>
         </div>
         <div class="form-row checks">
-          <label class="switch"><input type="checkbox" id="sched_catchup" /><span></span>错过时刻自动补跑</label>
-          <label class="switch"><input type="checkbox" id="sched_runOnStart" /><span></span>软件启动后立即检查计划</label>
-          <label class="switch"><input type="checkbox" id="sched_skipWeekends" /><span></span>周末不执行</label>
+          <label class="switch"><input type="checkbox" id="auto_quiet" /><span></span>静默启动（不自动打开控制台页面）</label>
+          <label class="switch"><input type="checkbox" id="auto_notify" /><span></span>结束时弹系统通知</label>
+          <label class="switch"><input type="checkbox" id="auto_network" /><span></span>开跑前先检查网络</label>
         </div>
       </div>
 
@@ -193,34 +198,41 @@
         <div class="card-head"><h2>搜索设置</h2></div>
         <div class="form-row checks">
           <label class="switch"><input type="checkbox" id="search_enabled" /><span></span>启用自动搜索</label>
-          <label class="switch"><input type="checkbox" id="search_autoFill" /><span></span>自动刷满（积分不再增长即停止）</label>
+          <label class="switch"><input type="checkbox" id="search_autoFill" /><span></span>自动刷满（以「积分明细」为准）</label>
           <label class="switch"><input type="checkbox" id="search_mobileMode" /><span></span>移动端模式（手机 UA 搜索）</label>
         </div>
         <div class="form-row">
           <label>单次最大搜索次数</label>
           <input type="number" id="search_max" min="1" max="200" />
-          <div class="tip">安全上限。开启「自动刷满」后，通常会在积分不再增加时提前停止。</div>
+          <div class="tip">单次运行的安全上限。全天另有按等级计算的次数上限（金牌 40 次 / 银牌 20 次），额度满了会自动停。</div>
         </div>
         <div class="form-row">
           <label>搜索间隔（秒）</label>
           <input type="number" id="search_minDelay" min="1" max="120" class="tiny" />
           <span class="unit">—</span>
           <input type="number" id="search_maxDelay" min="1" max="180" class="tiny" />
-          <div class="tip">随机间隔，模拟真人节奏，建议 3–8 秒。</div>
+          <div class="tip">随机间隔，模拟真人节奏。建议 8–15 秒：间隔太密时微软会「搜了但不计分」，反而要补搜好几次。</div>
         </div>
         <div class="form-row">
-          <label>连续未涨分则停止</label>
-          <input type="number" id="search_stopNoGain" min="1" max="10" />
-          <span class="unit">次</span>
+          <label>补搜轮数</label>
+          <input type="number" id="search_refillRounds" min="1" max="5" />
+          <span class="unit">轮</span>
+          <div class="tip">跑完一轮后若「积分明细」还差几分，最多再补几轮（含第一轮）。</div>
+        </div>
+        <div class="form-row">
+          <label>补搜前等待</label>
+          <input type="number" id="search_refillSettle" min="0" max="180" step="5" />
+          <span class="unit">秒</span>
+          <div class="tip">发现差额后先等一会儿再补：搜索积分入账常有几十秒延迟，等一等能避免白搜。</div>
         </div>
         <div class="form-row">
           <label>搜索词来源</label>
           <select id="search_querySource">
-            <option value="mixed">混合（内置词库，推荐）</option>
-            <option value="news">必应热榜话题</option>
+            <option value="mixed">混合（内置词库 + 实时热词，推荐）</option>
+            <option value="news">只用热榜话题（实时抓取）</option>
             <option value="custom">自定义词库</option>
           </select>
-          <div class="tip">自定义词库：<code>data/accounts/&lt;账号id&gt;/queries.txt</code>，每行一个关键词。</div>
+          <div class="tip">热词每次运行现抓（百度 / 今日头条 / 知乎），抓不到才退到必应首页话题。自定义词库：<code>data/accounts/&lt;账号id&gt;/queries.txt</code>，每行一个关键词。</div>
         </div>
         <div class="form-row checks">
           <label class="switch"><input type="checkbox" id="search_verify" /><span></span>搜索后校验积分增长</label>
@@ -244,6 +256,20 @@
           移动应用签到只能在手机「必应」App 内完成，网页端没有对应接口。开启后本工具会在每次运行时
           <strong>准确检测并提示</strong>该任务状态（不会假装完成）。
         </div>
+
+        <!-- 永不执行清单：全局，不受上面「仅当前账号 / 全局默认」影响 -->
+        <div class="task-skip-box">
+          <div class="tsb-head">
+            <span class="tsb-title">永不执行的任务 <span class="pill" id="skipCount">0</span></span>
+            <button class="btn ghost sm" id="btnSkipClear">清空清单</button>
+          </div>
+          <div class="tsb-tip">
+            在账号页的任务清单里，每一项后面都有「永不执行」按钮；点一下即加入本清单并<strong>立即保存</strong>。
+            这类任务是微软按活动批量发给一批账号的（同一张卡 8 个账号都会出现），所以清单<strong>对所有账号生效</strong>，
+            不论上面选的是「仅当前账号」还是「全局默认」。加进来之后：不点击、不计入「今日未完成」、也不会再催你手动做。
+          </div>
+          <div id="skipList" class="list"></div>
+        </div>
       </div>
 
       <div class="card">
@@ -264,42 +290,52 @@
         </div>
       </div>
 
+      <!-- ---------- 以下是「软件维护」类，统一放在设置页最下面 ---------- -->
+      <div class="section-sep"><span>软件维护</span></div>
+
       <div class="card">
         <div class="card-head"><h2>系统托盘与开机自启</h2></div>
         <div class="form-row checks">
           <label class="switch"><input type="checkbox" id="tray_enabled" /><span></span>最小化到系统托盘常驻</label>
           <label class="switch"><input type="checkbox" id="tray_autostart" /><span></span>开机自动启动</label>
         </div>
-        <div class="tip">开启托盘后，关闭控制台页面软件仍会在后台按计划执行。</div>
-      </div>
-    </section>
-
-    <!-- ============ 备份与恢复 ============ -->
-    <section class="view" id="view-backup">
-      <header class="page-head">
-        <h1>备份与恢复</h1>
-        <div class="actions">
-          <button class="btn primary" id="btnExport">导出备份</button>
-          <button class="btn" id="btnPickImport">导入备份…</button>
-          <input type="file" id="importFile" accept=".zip" hidden />
+        <div class="form-row">
+          <label>当前状态</label>
+          <div id="trayState" class="tray-state">检查中…</div>
         </div>
-      </header>
-
-      <div class="card tip-card">
-        <p>把本工具的数据打包成一个 <code>.zip</code>，可用于<strong>换电脑迁移</strong>、<strong>重装后恢复</strong>或<strong>定期存档</strong>。</p>
-        <p>选择要包含的内容后点「导出备份」；恢复时点「导入备份…」选择文件，再决定用哪种方式合并。</p>
+        <div class="form-row">
+          <button class="btn sm" id="btnTrayRestart">重启托盘</button>
+          <button class="btn ghost sm" id="btnAutostartFix">重新注册开机自启</button>
+        </div>
+        <div class="tip" style="margin-left:0">
+          开启托盘后，关闭控制台页面软件仍会在后台自动补跑未完成账号。<br />
+          Windows 11 默认把新出现的托盘图标收进任务栏的 <strong>^</strong> 里（不是没启动）。
+          点开 <strong>^</strong> 找到本程序的图标，用鼠标拖到任务栏上即可固定显示。
+        </div>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h2>1. 选择要备份的内容</h2>
+          <h2>数据备份</h2>
+          <div class="actions">
+            <button class="btn sm primary" id="btnExport">导出备份</button>
+            <button class="btn sm" id="btnPickImport">导入备份…</button>
+            <input type="file" id="importFile" accept=".zip" hidden />
+          </div>
+        </div>
+        <div class="tip" style="margin-left:0;margin-bottom:12px">
+          把本工具的数据打包成一个 <code>.zip</code>，可用于<strong>换电脑迁移</strong>、<strong>重装后恢复</strong>或<strong>定期存档</strong>。
+          选择要包含的内容后点「导出备份」；恢复时点「导入备份…」选择文件，再决定用哪种方式合并。
+        </div>
+        <div class="card-sub-head">
+          <span>选择要备份的内容</span>
           <div class="actions">
             <button class="btn ghost sm" id="btnCatAll">全选</button>
             <button class="btn ghost sm" id="btnCatNone">全不选</button>
             <button class="btn ghost sm" id="btnCatSafe">仅基础项</button>
           </div>
         </div>
-        <div id="catList" class="cat-list"><div class="muted">正在统计…</div></div>
+        <div id="catList" class="cat-list"><div class="muted">点右上「导出备份」时自动统计各项体积（登录态目录较大，不影响其它页面）。</div></div>
         <div class="cat-total" id="catTotal"></div>
         <div class="form-row">
           <label>备份文件名</label>
@@ -309,13 +345,13 @@
       </div>
 
       <div class="card">
-        <div class="card-head"><h2>2. 已有备份</h2><button class="btn ghost sm" id="btnRefreshBackups">刷新</button></div>
+        <div class="card-head"><h2>已有备份</h2><button class="btn ghost sm" id="btnRefreshBackups">刷新</button></div>
         <div id="backupList" class="list"><div class="muted">暂无备份</div></div>
-        <div class="tip" id="backupDirTip"></div>
+        <div class="tip" id="backupDirTip" style="margin-left:0"></div>
       </div>
 
       <div class="card" id="importPanel" hidden>
-        <div class="card-head"><h2>3. 恢复备份</h2></div>
+        <div class="card-head"><h2>恢复备份</h2></div>
         <div id="importPreview"></div>
         <div class="form-row">
           <label>恢复方式</label>
@@ -337,6 +373,18 @@
           <code>browser-profile.bak-时间戳</code>，不会直接丢弃。
         </div>
       </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>存储与清理</h2>
+          <button class="btn ghost sm" id="btnStorageRefresh">重新统计</button>
+        </div>
+        <div class="tip" style="margin-left:0;margin-bottom:12px">
+          这三类只是记录，删掉不影响自动签到：<strong>运行日志</strong>、<strong>失败截图</strong>、<strong>运行记录</strong>。
+          登录态、设置、备份文件不会被清理。
+        </div>
+        <div id="storageList" class="list"><div class="muted">正在统计…</div></div>
+      </div>
     </section>
 
     <!-- ============ 历史 ============ -->
@@ -354,7 +402,7 @@
         <h1>运行日志</h1>
         <div class="actions">
           <label class="switch"><input type="checkbox" id="autoScroll" checked /><span></span>自动滚动</label>
-          <button class="btn ghost" id="btnClearLogs">清空</button>
+          <button class="btn ghost" id="btnClearLogs">清空显示</button>
         </div>
       </header>
       <div class="card log-card"><pre id="logBox" class="log-box"></pre></div>

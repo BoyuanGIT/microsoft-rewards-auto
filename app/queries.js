@@ -102,6 +102,143 @@ export function generateQueries(n, opts = {}) {
   return out;
 }
 
+/* ---------------- 打乱 / 跨账号去重 ---------------- */
+
+export function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+/** 记录「今天各账号搜过哪些词」，用于跨账号去重 */
+const RECENT_FILE = new URL('../data/query-recent.json', import.meta.url);
+
+function dateKey(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function readRecent() {
+  try {
+    const j = JSON.parse(fs.readFileSync(RECENT_FILE, 'utf8'));
+    return j && typeof j === 'object' ? j : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeRecent(obj) {
+  try {
+    const keep = new Set([dateKey(), dateKey(new Date(Date.now() - 86400000))]);
+    for (const k of Object.keys(obj)) if (!keep.has(k)) delete obj[k];
+    fs.writeFileSync(RECENT_FILE, JSON.stringify(obj), 'utf8');
+  } catch { /* 记录失败不影响搜索 */ }
+}
+
+/** 同一天内、其它账号已经用过的词 */
+function usedByOthers(accountId) {
+  const all = readRecent()[dateKey()] || {};
+  const set = new Set();
+  for (const [id, list] of Object.entries(all)) {
+    if (id === (accountId || '_')) continue;
+    for (const q of list || []) set.add(q);
+  }
+  return set;
+}
+
+export function recordQueries(accountId, list) {
+  if (!list || !list.length) return;
+  const obj = readRecent();
+  const key = dateKey();
+  obj[key] = obj[key] || {};
+  const mine = new Set(obj[key][accountId || '_'] || []);
+  for (const q of list) mine.add(q);
+  obj[key][accountId || '_'] = [...mine].slice(-400);
+  writeRecent(obj);
+}
+
+/**
+ * 生成一次执行的完整搜索顺序。
+ *
+ * 三个要解决的问题：
+ *   1. 原来热榜词在固定位置（第 0、2、4…）循环，每个账号一模一样 -> 现在按账号打乱、
+ *      随机撒在靠前的位置；
+ *   2. 同一个词在一次执行里被重复搜（`i % pool.length` 循环取）-> 现在不重复；
+ *   3. 多账号同一天搜同一批词 -> 现在避开其它账号今天用过的词（词不够时才回退复用）。
+ *
+ * @param {{ target:number, hot?:string[], generated?:string[], accountId?:string|null }} o
+ */
+export function planQueries(o) {
+  const target = Math.max(0, Number(o.target) || 0);
+  const accountId = o.accountId || null;
+  const others = usedByOthers(accountId);
+
+  const taken = new Set();
+  const pickFresh = (pool) => {
+    const used = [];
+    const rest = [];
+    for (const q of shuffle(pool)) {
+      if (!q || taken.has(q)) continue;
+      (others.has(q) ? rest : used).push(q);
+    }
+    return { fresh: used, reused: rest };
+  };
+
+  // 热榜词：默认最多用三成多，且优先挑别人没用过的（words 全用热榜时传 hotRatio: 1）
+  const ratio = typeof o.hotRatio === 'number' ? o.hotRatio : 0.35;
+  const hotPick = pickFresh(o.hot || []);
+  const hotWanted = Math.min(hotPick.fresh.length + hotPick.reused.length,
+    Math.max(3, Math.round(target * ratio)));
+  const hotList = [...hotPick.fresh, ...hotPick.reused].slice(0, hotWanted);
+
+  // 词库词：先挑别人没用过的，不够再复用
+  const genPick = pickFresh(o.generated || []);
+  const genPool = [...genPick.fresh, ...genPick.reused];
+
+  // 把热榜词撒在随机位置（偏靠前，像真人先看热点再慢慢搜）
+  const slots = new Set();
+  const hotVecinity = Math.max(1, Math.min(target, Math.ceil(target * 0.6)));
+  let guard = 0;
+  while (slots.size < hotList.length && guard++ < 500) {
+    const span = Math.min(target, hotVecinity + 3);
+    slots.add(Math.floor(Math.random() * span));
+  }
+
+  const plan = [];
+  let hi = 0;
+  let gi = 0;
+  for (let i = 0; i < target; i++) {
+    if (slots.has(i) && hi < hotList.length) {
+      const q = hotList[hi++];
+      if (!taken.has(q)) { taken.add(q); plan.push(q); continue; }
+    }
+    while (gi < genPool.length && taken.has(genPool[gi])) gi++;
+    if (gi < genPool.length) {
+      const q = genPool[gi++];
+      taken.add(q);
+      plan.push(q);
+    } else if (hi < hotList.length) {
+      const q = hotList[hi++];
+      if (!taken.has(q)) { taken.add(q); plan.push(q); }
+    }
+  }
+
+  // 还是不够（词库太小）：用带后缀的变体补齐，仍保证不重样
+  let n = 1;
+  while (plan.length < target) {
+    const base = (o.generated || [])[plan.length % Math.max(1, (o.generated || []).length)] || '今日热点';
+    const q = `${base} ${pick(['最新', '2026', '相关消息', '怎么样', '推荐'])}`.trim();
+    if (!taken.has(q)) { taken.add(q); plan.push(q); }
+    else plan.push(`${q} ${n++}`);
+  }
+
+  recordQueries(accountId, plan);
+  return plan;
+}
+
 /** 中文数字转阿拉伯，用于解析 "搜索: 3/5" 这类文本（本地化容错） */
 export function parseProgress(text) {
   const m = String(text || '').match(/(\d+)\s*\/\s*(\d+)/);
