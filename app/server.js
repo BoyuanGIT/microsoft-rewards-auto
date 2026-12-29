@@ -11,7 +11,7 @@ import {
   DEFAULT_APPLICATION, DEFAULT_ACCOUNT_OVERRIDES,
 } from './config.js';
 import { loadState, saveState, todayKey, dropStateCache } from './store.js';
-import { log, subscribe, recentLogs } from './logger.js';
+import { log, subscribe, recentLogs, clearLogs as clearLoggerLogs } from './logger.js';
 import { runOnce, isRunning, cancelRun, currentRunningAccount } from './runner.js';
 import { listBrowsers, guideLogin, closeBrowser, isBrowserOpen, signOut, openForAccount } from './browser.js';
 import { markLoggingIn, isLoggingIn } from './locks.js';
@@ -35,7 +35,7 @@ import { completeSearchBarTask } from './searchbar.js';
 import {
   scanBackup, exportBackup, inspectBackup, importBackup, backupDir,
 } from './backup.js';
-import { scanStorage, clearStorage } from './storage.js';
+import { scanStorage, clearStorage, clearHistory } from './storage.js';
 import { listSkips, addSkip, removeSkip, clearSkips } from './skip.js';
 
 /** 备份文件名安全化：只允许字母数字、点、横线、下划线、中文 */
@@ -462,6 +462,17 @@ export function createServer() {
         const acc = getAccount(id);
         if (!acc) return json(res, 200, { ok: true, data: [] });
         return json(res, 200, { ok: true, data: (loadState(acc.id).history || []).slice(0, 100) });
+      }
+
+      if (p === '/api/history/clear' && req.method === 'POST') {
+        const r = clearHistory();
+        return json(res, 200, { ok: true, data: r });
+      }
+
+      if (p === '/api/logs/clear' && req.method === 'POST') {
+        const body = await readBody(req).catch(() => ({}));
+        const r = clearLoggerLogs({ includeToday: body.includeToday !== false });
+        return json(res, 200, { ok: true, data: r });
       }
 
       /* ---------------- 本地缓存（可清理） ---------------- */

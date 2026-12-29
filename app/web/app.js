@@ -3489,11 +3489,67 @@
       clearTimeout(S.ui._logKwTimer);
       S.ui._logKwTimer = setTimeout(() => renderLogs(false), 150);
     });
+    $('btnClearHistory')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        let total = S.history.length;
+        try {
+          const st = await api('/api/storage');
+          total = st.data?.history?.entries ?? total;
+        } catch { /* 统计接口失败则用当前列表条数兜底 */ }
+        const ok = await confirmDialog({
+          title: '清空历史记录？',
+          desc: `将永久删除全部账号的历史执行记录（当前共 ${total} 条，正在执行中的记录会保留）。不会删除账号、设置和今日任务进度。`,
+          confirmText: '确认删除',
+          danger: true,
+        });
+        if (!ok) return;
+        const res = await api('/api/history/clear', { method: 'POST', body: {} });
+        if (res.ok === false) throw new Error(res.error || '清空失败');
+        const removed = Number(res.data?.removed || 0);
+        S.ui.histCache = {};
+        await loadHistory(false);
+        renderHistory();
+        toast(`已删除 ${removed} 条历史记录`, 'ok');
+      } catch (err) {
+        toast('清空历史记录失败：' + (err?.message || String(err)), 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     $('btnReloadLogs')?.addEventListener('click', () => loadLogs());
     $('btnClearLogs')?.addEventListener('click', () => {
       S.logs = [];
       renderLogs(false);
-      if ($('logMeta')) $('logMeta').textContent = '当前显示已清空（磁盘日志文件未受影响）';
+      if ($('logMeta')) $('logMeta').textContent = '当前显示已清空（后端缓冲与磁盘日志文件未受影响）';
+    });
+    $('btnClearLogFiles')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const ok = await confirmDialog({
+          title: '删除日志文件？',
+          desc: '将永久删除磁盘上保存的全部运行日志文件（含今天正在写入的日志文件），并同时清空后端内存中的日志缓冲。删除后刷新页面也不会恢复。不影响历史执行记录、账号与设置。',
+          confirmText: '确认删除',
+          danger: true,
+        });
+        if (!ok) return;
+        const res = await api('/api/logs/clear', { method: 'POST', body: { includeToday: true } });
+        if (res.ok === false) throw new Error(res.error || '删除失败');
+        const d = res.data || {};
+        S.logs = [];
+        await loadLogs();
+        const sizeTip = d.freedBytes > 0 ? `，释放约 ${fmtBytes(d.freedBytes)}` : '';
+        toast(`已删除 ${d.deletedFiles || 0} 个日志文件并清空内存缓冲${sizeTip}`, 'ok');
+      } catch (err) {
+        toast('删除日志文件失败：' + (err?.message || String(err)), 'error');
+      } finally {
+        btn.disabled = false;
+      }
     });
 
     // 设置折叠分组状态记忆

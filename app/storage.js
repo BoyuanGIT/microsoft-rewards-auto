@@ -13,8 +13,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { LOG_DIR, accountShotDir, accountStateFile } from './paths.js';
 import { getAccounts } from './config.js';
-import { loadState, saveState, dropStateCache } from './store.js';
-import { log } from './logger.js';
+import { loadState, saveState } from './store.js';
+import { log, clearLogs as clearLoggerLogs } from './logger.js';
+
+/** 清空全部账号的历史执行记录（保留 status === 'running' 的进行中记录），同步 store 内存缓存并原子落盘 */
+export function clearHistory() {
+  let removed = 0;
+  let remaining = 0;
+  for (const a of getAccounts()) {
+    const st = loadState(a.id);
+    const hist = Array.isArray(st.history) ? st.history : [];
+    const keep = hist.filter((h) => h && h.status === 'running');
+    if (keep.length !== hist.length) {
+      removed += hist.length - keep.length;
+      saveState(a.id, { history: keep });
+    }
+    remaining += keep.length;
+  }
+  return { removed, remaining, keptRunning: remaining };
+}
 
 function listFiles(dir, filter = null) {
   const out = [];
@@ -77,13 +94,9 @@ export function scanStorage() {
 export function clearStorage(targets = [], opts = {}) {
   const want = new Set(targets);
   const done = { logs: 0, screenshots: 0, history: 0 };
-  const today = todayLogFile();
 
   if (want.has('logs')) {
-    for (const f of listFiles(LOG_DIR, (n) => n.endsWith('.log'))) {
-      if (!opts.includeToday && path.basename(f.abs) === today) continue;
-      try { fs.unlinkSync(f.abs); done.logs += 1; } catch { /* 忽略 */ }
-    }
+    done.logs = clearLoggerLogs({ includeToday: !!opts.includeToday }).deletedFiles;
   }
 
   if (want.has('screenshots')) {
@@ -95,13 +108,8 @@ export function clearStorage(targets = [], opts = {}) {
   }
 
   if (want.has('history')) {
-    for (const a of getAccounts()) {
-      const st = loadState(a.id);
-      done.history += (st.history || []).length;
-      // 只清逐次记录，保留累计执行次数与累计积分（那是统计口径，不是流水）
-      saveState(a.id, { history: [] });
-      dropStateCache(a.id);
-    }
+    // 只清逐次记录，保留累计统计与进行中记录
+    done.history = clearHistory().removed;
   }
 
   if (done.logs || done.screenshots || done.history) {

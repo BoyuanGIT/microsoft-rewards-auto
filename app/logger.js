@@ -69,6 +69,31 @@ export function recentLogs() {
   return buffer.slice(-300);
 }
 
+/** 清空内存日志缓冲并删除磁盘 .log 文件；清完不再自动写摘要日志，保证 /api/logs 立即为空 */
+export function clearLogs(opts = {}) {
+  const includeToday = opts.includeToday !== false;
+  buffer = [];
+  let deletedFiles = 0;
+  let freedBytes = 0;
+  const todayName = path.basename(logFile());
+  try {
+    if (!fs.existsSync(LOG_DIR)) return { deletedFiles, freedBytes, includeToday };
+    for (const name of fs.readdirSync(LOG_DIR)) {
+      if (!name.endsWith('.log')) continue;
+      if (!includeToday && name === todayName) continue;
+      const abs = path.join(LOG_DIR, name);
+      try {
+        const st = fs.statSync(abs);
+        if (!st.isFile()) continue;
+        fs.unlinkSync(abs);
+        deletedFiles += 1;
+        freedBytes += st.size;
+      } catch { /* 单个文件删不掉不影响其余 */ }
+    }
+  } catch { /* 忽略目录读取失败 */ }
+  return { deletedFiles, freedBytes, includeToday };
+}
+
 /** 清理过期日志 */
 export function pruneLogs(retentionDays = 14) {
   try {

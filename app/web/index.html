@@ -499,11 +499,14 @@
               <h1>历史记录</h1>
               <div class="page-sub" id="historyAccount">—</div>
             </div>
-            <label class="switch" for="historyAll">
-              <input type="checkbox" id="historyAll" />
-              <span class="track" aria-hidden="true"></span>
-              <span class="switch-label">显示全部账号</span>
-            </label>
+            <div class="head-actions">
+              <button type="button" class="btn danger" id="btnClearHistory">清空历史记录</button>
+              <label class="switch" for="historyAll">
+                <input type="checkbox" id="historyAll" />
+                <span class="track" aria-hidden="true"></span>
+                <span class="switch-label">显示全部账号</span>
+              </label>
+            </div>
           </div>
 
           <div class="filter-bar" role="search" aria-label="筛选历史记录">
@@ -546,7 +549,8 @@
             </div>
             <div class="btn-row">
               <button type="button" class="btn sm" id="btnReloadLogs">重新拉取日志</button>
-              <button type="button" class="btn sm" id="btnClearLogs">清空显示</button>
+              <button type="button" class="btn sm" id="btnClearLogs">清空当前显示</button>
+              <button type="button" class="btn sm danger" id="btnClearLogFiles">删除日志文件</button>
             </div>
           </div>
 
