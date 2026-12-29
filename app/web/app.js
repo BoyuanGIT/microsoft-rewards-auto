@@ -91,7 +91,8 @@
   /* ---------------- 全局状态 ---------------- */
 
   const VIEW_TITLES = {
-    dashboard: '账号总览',
+    autopilot: '自动托管',
+    dashboard: '账号详情',
     accounts: '账号管理',
     settings: '设置',
     history: '历史记录',
@@ -544,6 +545,7 @@
       try { history.replaceState(null, '', '#' + name); } catch { /* 忽略 */ }
 
       renderAccountTabs();
+      if (name === 'autopilot') renderAutopilot();
       if (name === 'dashboard') renderDashboard();
       if (name === 'accounts') renderAccounts();
       if (name === 'settings') enterSettingsView();
@@ -597,14 +599,17 @@
   }
 
   function selectAccount(id) {
-    if (!id || S.currentAccountId === id) return;
-    S.currentAccountId = id;
-    localStorage.setItem('mr.currentAccountId', id);
-    renderAccountTabs();
-    updateMobileAccountLabel();
-    renderDashboard();
-    if (S.view === 'accounts') renderAccounts();
-    if (S.view === 'history') { S.historyPage = 1; loadHistory(true).then(renderHistory); }
+    if (!id) return;
+    if (S.currentAccountId !== id) {
+      S.currentAccountId = id;
+      localStorage.setItem('mr.currentAccountId', id);
+      renderAccountTabs();
+      updateMobileAccountLabel();
+      renderDashboard();
+      if (S.view === 'accounts') renderAccounts();
+      if (S.view === 'history') { S.historyPage = 1; loadHistory(true).then(renderHistory); }
+    }
+    if (S.view !== 'dashboard') switchView('dashboard');
   }
 
   function goAccountDashboard(accId) {
@@ -856,7 +861,7 @@
     });
 
     const navBadge = $('navApBadge');
-    const navBtn = $('btnNavAutopilot');
+    const navBtn = document.querySelector('.nav-btn[data-view="autopilot"]');
     if (navBadge) {
       const apRows = Array.isArray(ap.accounts) ? ap.accounts : [];
       const blockedCount = apRows.filter((a) => a && a.blocked).length;
@@ -958,11 +963,9 @@
     ensureCurrentAccount();
     const cur = currentAccount();
     if ($('headAccount')) $('headAccount').textContent = cur ? cur.label : '';
-    if ($('dashCurAccName')) $('dashCurAccName').textContent = cur && cur.label ? cur.label : '未选择';
     renderDashboardAlerts(cur);
     renderDashboardKpis(cur);
     renderRunLiveBanner();
-    renderAutopilot();
     renderSnapshotCard(cur);
     renderLastRunCard(cur);
     renderRecentList(cur);
@@ -3127,12 +3130,10 @@
     renderAccountTabs();
 
     if (S.view === 'dashboard') {
-      const autoFocus = $('autoList')?.contains(document.activeElement);
       const cur = currentAccount();
       renderDashboardAlerts(cur);
       renderDashboardKpis(cur);
       renderRunLiveBanner();
-      if (!autoFocus) renderAutopilot();
       renderSnapshotCard(cur);
       renderLastRunCard(cur);
       renderRecentList(cur);
@@ -3150,8 +3151,8 @@
       const typing = $('settingsForm')?.contains(document.activeElement);
       if (!S.settings.dirty && !typing && !S.settings.saving && !S.backup.exporting) populateSettingsForm();
       else if (!S.settings.dirty) renderTrayState();
-      renderAutopilot();
     }
+    if (!(S.view === 'autopilot' && $('autoCard')?.contains(document.activeElement))) renderAutopilot();
   }
 
   function populateBrowserSelect(st) {
@@ -3424,11 +3425,15 @@
     $$('.nav-btn[data-view]').forEach((btn) => {
       btn.addEventListener('click', () => switchView(btn.dataset.view));
     });
-    $('btnNavAutopilot')?.addEventListener('click', () => {
-      switchView('dashboard'); setTimeout(() => { const el = $('autoCard'); if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'start' }); el.classList.remove('ap-flash'); void el.offsetWidth; el.classList.add('ap-flash'); } }, 80);
-    });
-    $$('[data-view-link]').forEach((btn) => {
-      btn.addEventListener('click', () => switchView(btn.dataset.viewLink));
+    $('btnApSweepAll')?.addEventListener('click', (e) => doCheckNow(e.currentTarget));
+    $('btnApGoSettings')?.addEventListener('click', () => {
+      switchView('settings');
+      const det = document.querySelector('details[data-group="autopilot"]');
+      if (det) {
+        det.open = true;
+        S.settings.opened.add(det.dataset.group);
+        setTimeout(() => det.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
+      }
     });
     $('btnNavToggle')?.addEventListener('click', () => openMobileNav(!document.body.classList.contains('nav-open')));
     $('navBackdrop')?.addEventListener('click', () => openMobileNav(false));
@@ -3525,7 +3530,7 @@
     });
     await bootRefresh();
     const hashView = location.hash.replace(/^#/, '');
-    switchView(VIEW_TITLES[hashView] ? hashView : 'dashboard', { force: true });
+    switchView(VIEW_TITLES[hashView] ? hashView : 'autopilot', { force: true });
     connectSse();
   }
 
